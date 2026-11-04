@@ -240,6 +240,7 @@ class OpenAITranslator(BaseTranslator):
         send_dashscope_header=False,
         send_temperature=True,
         reasoning=None,
+        thinking=None,
         fallback_base_url=None,
         fallback_api_key=None,
         fallback_model=None,
@@ -260,7 +261,7 @@ class OpenAITranslator(BaseTranslator):
                 limits=httpx.Limits(
                     max_connections=None, max_keepalive_connections=None
                 ),
-                timeout=60,  # Set a reasonable timeout
+                timeout=600,
             ),
         )
         if send_temperature:
@@ -300,6 +301,11 @@ class OpenAITranslator(BaseTranslator):
         if self.reasoning:
             self.extra_body["reasoning"] = {"effort": self.reasoning}
             self.add_cache_impact_parameters("reasoning", self.reasoning)
+        self.thinking = thinking
+        if self.thinking:
+            # DeepSeek-style thinking switch: {"type": "enabled"|"disabled"}
+            self.extra_body["thinking"] = {"type": self.thinking}
+            self.add_cache_impact_parameters("thinking", self.thinking)
         if self.enable_json_mode_if_requested:
             self.add_cache_impact_parameters(
                 "enable_json_mode_if_requested", self.enable_json_mode_if_requested

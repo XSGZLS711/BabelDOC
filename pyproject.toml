@@ -1,6 +1,6 @@
 [project]
 name = "BabelDOC"
-version = "0.5.24"
+version = "0.6.4"
 description = "Yet Another Document Translator"
 license = "AGPL-3.0"
 readme = "README.md"
@@ -22,17 +22,18 @@ dependencies = [
     "httpx[socks]>=0.27.0",
     "huggingface-hub>=0.27.0",
     "numpy>=2.0.2",
-    "onnx>=1.18.0",
-    "onnxruntime>=1.16.1",
+    "onnx>=1.21.0",
+    "onnxruntime>=1.16.1,<1.24; python_version < '3.11'",
+    "onnxruntime>=1.16.1; python_version >= '3.11'",
     "openai>=1.59.3",
     "anthropic>=0.40.0",
     "orjson>=3.10.14",
     "charset-normalizer >= 2.0.0",
-    "cryptography >= 36.0.0",
+    "cryptography >= 46.0.7",
     #    "pdfminer-six==20250416",
     "peewee>=3.17.8",
     "psutil>=7.0.0",
-    "pymupdf>=1.25.1",
+    "pymupdf>=1.26.7",
     "rich>=13.9.4",
     "toml>=0.10.2",
     "tqdm>=4.67.1",
@@ -45,7 +46,6 @@ dependencies = [
     "tiktoken>=0.9.0",
     "Levenshtein>=0.27.1",
     "opencv-python-headless>=4.10.0.84",
-    "rapidocr-onnxruntime>=1.4.4",
     "pyzstd>=0.17.0",
     "hyperscan>=0.7.13",
     "rtree>=1.4.0",
@@ -137,7 +137,10 @@ max-complexity = 10 # 函数圈复杂度阈值
 [tool.ruff.lint.per-file-ignores]
 "babeldoc/babeldoc_exception/BabelDOCException.py" = ["N999"]
 "babeldoc/format/pdf/pdfinterp.py" = ["N"] # 忽略命名规范
+"babeldoc/tools/executor/babeldoc_adapter.py" = ["F401"]
+"babeldoc/tools/executor/server.py" = ["N802"]
 "tests/*" = ["S101"]            # 在测试文件中允许 assert
+"scripts/*/tests/*" = ["S101", "S106"]  # scaffold tests: allow assert + token fixture
 "**/__init__.py" = ["F401"]     # 允许未使用的导入
 # 忽略 S311 警告，因为这是有意的
 "babeldoc/format/pdf/document_il/midend/paragraph_finder.py" = ["S311"]
@@ -159,13 +162,12 @@ dev = [
     "pylance>=0.29.0",
     "py-spy>=0.4.0",
 ]
-
 [tool.pytest.ini_options]
 pythonpath = [".", "src"]
 testpaths = ["tests"]
 
 [bumpver]
-current_version = "0.5.24"
+current_version = "0.6.4"
 version_pattern = "MAJOR.MINOR.PATCH[.PYTAGNUM]"
 
 [bumpver.file_patterns]
@@ -184,7 +186,6 @@ version_pattern = "MAJOR.MINOR.PATCH[.PYTAGNUM]"
 ]
 
 [tool.uv.sources]
-yadt = { path = ".", editable = true }
 # The macOS 14 wheel fails to load PROPACK on macOS 27. Keep Python 3.10
 # on the official macOS 12 wheel, verified with PROPACK and scikit-image.
 scipy = { url = "https://files.pythonhosted.org/packages/a0/6e/0c3bf90fae0e910c274db43304ebe25a6b391327f3f10b5dcc638c090795/scipy-1.15.3-cp310-cp310-macosx_12_0_arm64.whl", marker = "sys_platform == 'darwin' and platform_machine == 'arm64' and python_version == '3.10'" }
