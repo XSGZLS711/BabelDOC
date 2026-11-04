@@ -1151,6 +1151,55 @@ class PdfParagraph:
             "type": "Attribute",
         },
     )
+    first_line_offset: float | None = field(
+        default=None,
+        metadata={
+            "name": "firstLineOffset",
+            "type": "Attribute",
+        },
+    )
+    continuation_indent: float | None = field(
+        default=None,
+        metadata={
+            "name": "continuationIndent",
+            "type": "Attribute",
+        },
+    )
+    list_item: bool | None = field(
+        default=None,
+        metadata={
+            "name": "listItem",
+            "type": "Attribute",
+        },
+    )
+    list_level: int | None = field(
+        default=None,
+        metadata={
+            "name": "listLevel",
+            "type": "Attribute",
+        },
+    )
+    list_marker: str | None = field(
+        default=None,
+        metadata={
+            "name": "listMarker",
+            "type": "Attribute",
+        },
+    )
+    force_translate: bool | None = field(
+        default=None,
+        metadata={
+            "name": "forceTranslate",
+            "type": "Attribute",
+        },
+    )
+    preserve_source_alignment: bool | None = field(
+        default=None,
+        metadata={
+            "name": "preserveSourceAlignment",
+            "type": "Attribute",
+        },
+    )
     debug_id: str | None = field(
         default=None,
         metadata={

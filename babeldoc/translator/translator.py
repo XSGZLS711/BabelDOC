@@ -6,6 +6,7 @@ import unicodedata
 from abc import ABC
 from abc import abstractmethod
 
+import anthropic
 import httpx
 import openai
 from tenacity import before_sleep_log
@@ -19,6 +20,29 @@ from babeldoc.translator.cache import TranslationCache
 from babeldoc.utils.atomic_integer import AtomicInteger
 
 logger = logging.getLogger(__name__)
+
+
+def _is_billing_or_quota_error(exc) -> bool:
+    """Detect billing/quota style errors that should use a configured fallback."""
+    if getattr(exc, "status_code", None) == 402:
+        return True
+
+    msg = str(exc).lower()
+    keywords = [
+        "usage limit",
+        "reached your usage",
+        "quota",
+        "billing",
+        "billing cycle",
+        "insufficient",
+        "membership benefits",
+        "membership is active",
+        "payment required",
+        "credit",
+        "credits",
+        "balance",
+    ]
+    return any(keyword in msg for keyword in keywords)
 
 
 def remove_control_characters(s):
@@ -216,6 +240,9 @@ class OpenAITranslator(BaseTranslator):
         send_dashscope_header=False,
         send_temperature=True,
         reasoning=None,
+        fallback_base_url=None,
+        fallback_api_key=None,
+        fallback_model=None,
     ):
         super().__init__(lang_in, lang_out, ignore_cache)
         self.options = {"temperature": 0}  # 随机采样可能会打断公式标记
@@ -244,6 +271,32 @@ class OpenAITranslator(BaseTranslator):
         self.send_temperature = send_temperature
         self.add_cache_impact_parameters("model", self.model)
         self.add_cache_impact_parameters("prompt", self.prompt(""))
+
+        # Optional fallback API (e.g. DeepSeek) used when the primary API hits
+        # rate limits or billing/quota errors. Once switched, all subsequent
+        # requests in this run go through the fallback client.
+        self.fallback_client = None
+        self.fallback_model = None
+        self.fallback_base_url = fallback_base_url
+        self.use_fallback = False
+        self._fallback_lock = threading.Lock()
+        if fallback_api_key:
+            self.fallback_client = openai.OpenAI(
+                base_url=fallback_base_url,
+                api_key=fallback_api_key,
+                http_client=httpx.Client(
+                    limits=httpx.Limits(
+                        max_connections=None, max_keepalive_connections=None
+                    ),
+                    timeout=60,
+                ),
+            )
+            self.fallback_model = fallback_model or model
+            logger.info(
+                "OpenAITranslator fallback configured: base_url=%s, model=%s",
+                fallback_base_url,
+                self.fallback_model,
+            )
         if self.reasoning:
             self.extra_body["reasoning"] = {"effort": self.reasoning}
             self.add_cache_impact_parameters("reasoning", self.reasoning)
@@ -256,25 +309,73 @@ class OpenAITranslator(BaseTranslator):
         self.completion_token_count = AtomicInteger()
         self.cache_hit_prompt_token_count = AtomicInteger()
 
+    def _get_active_client_and_model(self):
+        """Return (client, model) — fallback if it has been activated."""
+        if self.use_fallback and self.fallback_client is not None:
+            return self.fallback_client, self.fallback_model
+        return self.client, self.model
+
+    def _activate_fallback(self, reason: str = "rate limit"):
+        """Permanently switch this translator to the fallback API."""
+        if self.fallback_client is None:
+            return False
+        with self._fallback_lock:
+            if self.use_fallback:
+                return True
+            self.use_fallback = True
+            logger.warning(
+                "Primary OpenAI API hit %s. Switching to fallback API "
+                "(base_url=%s, model=%s) for the rest of this run.",
+                reason,
+                self.fallback_base_url,
+                self.fallback_model,
+            )
+            return True
+
     @retry(
         retry=retry_if_exception_type(openai.RateLimitError),
-        stop=stop_after_attempt(100),
+        stop=stop_after_attempt(5),
         wait=wait_exponential(multiplier=1, min=1, max=15),
         before_sleep=before_sleep_log(logger, logging.WARNING),
     )
-    def do_translate(self, text, rate_limit_params: dict = None) -> str:
+    def _do_translate_request(self, text, rate_limit_params: dict = None) -> str:
         options = {}
         if self.send_temperature:
             options.update(self.options)
 
-        response = self.client.chat.completions.create(
-            model=self.model,
+        client, model = self._get_active_client_and_model()
+        response = client.chat.completions.create(
+            model=model,
             **options,
             messages=self.prompt(text),
             extra_body=self.extra_body,
         )
         self.update_token_count(response)
         return response.choices[0].message.content.strip()
+
+    def do_translate(self, text, rate_limit_params: dict = None) -> str:
+        try:
+            return self._do_translate_request(text, rate_limit_params)
+        except openai.RateLimitError:
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("rate limit (do_translate)")
+                # Retry once on the fallback client.
+                return self._do_translate_request(text, rate_limit_params)
+            raise
+        except openai.PermissionDeniedError:
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("quota exhausted (do_translate)")
+                return self._do_translate_request(text, rate_limit_params)
+            raise
+        except openai.APIStatusError as e:
+            if (
+                _is_billing_or_quota_error(e)
+                and self.fallback_client is not None
+                and not self.use_fallback
+            ):
+                self._activate_fallback("quota exhausted (do_translate)")
+                return self._do_translate_request(text, rate_limit_params)
+            raise
 
     def prompt(self, text):
         return [
@@ -290,18 +391,15 @@ class OpenAITranslator(BaseTranslator):
 
     @retry(
         retry=retry_if_exception_type(openai.RateLimitError),
-        stop=stop_after_attempt(100),
+        stop=stop_after_attempt(5),
         wait=wait_exponential(multiplier=1, min=1, max=15),
         before_sleep=before_sleep_log(logger, logging.WARNING),
     )
-    def do_llm_translate(self, text, rate_limit_params: dict = None):
-        if text is None:
-            return None
-
+    def _do_llm_translate_request(self, text, rate_limit_params: dict = None):
         options = {}
         if self.send_temperature:
             options.update(self.options)
-        if self.enable_json_mode_if_requested and rate_limit_params.get(
+        if self.enable_json_mode_if_requested and rate_limit_params and rate_limit_params.get(
             "request_json_mode", False
         ):
             options["response_format"] = {"type": "json_object"}
@@ -311,9 +409,11 @@ class OpenAITranslator(BaseTranslator):
             extra_headers["X-DashScope-DataInspection"] = (
                 '{"input": "disable", "output": "disable"}'
             )
+
+        client, model = self._get_active_client_and_model()
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
+            response = client.chat.completions.create(
+                model=model,
                 **options,
                 max_tokens=2048,
                 messages=[
@@ -336,6 +436,31 @@ class OpenAITranslator(BaseTranslator):
             else:
                 raise
 
+    def do_llm_translate(self, text, rate_limit_params: dict = None):
+        if text is None:
+            return None
+        try:
+            return self._do_llm_translate_request(text, rate_limit_params)
+        except openai.RateLimitError:
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("rate limit (do_llm_translate)")
+                return self._do_llm_translate_request(text, rate_limit_params)
+            raise
+        except openai.PermissionDeniedError:
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("quota exhausted (do_llm_translate)")
+                return self._do_llm_translate_request(text, rate_limit_params)
+            raise
+        except openai.APIStatusError as e:
+            if (
+                _is_billing_or_quota_error(e)
+                and self.fallback_client is not None
+                and not self.use_fallback
+            ):
+                self._activate_fallback("quota exhausted (do_llm_translate)")
+                return self._do_llm_translate_request(text, rate_limit_params)
+            raise
+
     def update_token_count(self, response):
         try:
             if response.usage and response.usage.total_tokens:
@@ -355,6 +480,265 @@ class OpenAITranslator(BaseTranslator):
             if hit_count:
                 self.cache_hit_prompt_token_count.inc(hit_count)
         except Exception as e:
+            logger.exception("Error updating token count")
+
+    def get_formular_placeholder(self, placeholder_id: int | str):
+        return "{v" + str(placeholder_id) + "}", f"{{\\s*v\\s*{placeholder_id}\\s*}}"
+        return "{{" + str(placeholder_id) + "}}"
+
+    def get_rich_text_left_placeholder(self, placeholder_id: int | str):
+        return (
+            f"<style id='{placeholder_id}'>",
+            f"<\\s*style\\s*id\\s*=\\s*'\\s*{placeholder_id}\\s*'\\s*>",
+        )
+
+    def get_rich_text_right_placeholder(self, placeholder_id: int | str):
+        return "</style>", r"<\s*\/\s*style\s*>"
+
+
+class AnthropicTranslator(BaseTranslator):
+    name = "anthropic"
+
+    def __init__(
+        self,
+        lang_in,
+        lang_out,
+        model,
+        api_key=None,
+        base_url=None,
+        ignore_cache=False,
+        max_tokens=2048,
+        fallback_base_url=None,
+        fallback_api_key=None,
+        fallback_model=None,
+    ):
+        super().__init__(lang_in, lang_out, ignore_cache)
+        self.model = model
+        self.max_tokens = max_tokens
+        self.client = anthropic.Anthropic(
+            api_key=api_key,
+            base_url=base_url,
+            http_client=httpx.Client(
+                limits=httpx.Limits(
+                    max_connections=None, max_keepalive_connections=None
+                ),
+                timeout=60,
+            ),
+        )
+        self.add_cache_impact_parameters("model", self.model)
+        self.add_cache_impact_parameters("prompt", self.prompt(""))
+        self.token_count = AtomicInteger()
+        self.prompt_token_count = AtomicInteger()
+        self.completion_token_count = AtomicInteger()
+        self.cache_hit_prompt_token_count = AtomicInteger()
+
+        # Optional fallback API (e.g. DeepSeek). DeepSeek exposes an
+        # OpenAI-compatible interface, so we use the OpenAI SDK for it.
+        # Activated when the primary Anthropic API hits its rate limit or a
+        # billing/quota error such as 402 Payment Required. Once switched, all
+        # subsequent requests in this run go through the fallback client.
+        self.fallback_client = None
+        self.fallback_model = None
+        self.fallback_base_url = fallback_base_url
+        self.use_fallback = False
+        self._fallback_lock = threading.Lock()
+        if fallback_api_key:
+            self.fallback_client = openai.OpenAI(
+                base_url=fallback_base_url,
+                api_key=fallback_api_key,
+                http_client=httpx.Client(
+                    limits=httpx.Limits(
+                        max_connections=None, max_keepalive_connections=None
+                    ),
+                    timeout=60,
+                ),
+            )
+            self.fallback_model = fallback_model or model
+            logger.info(
+                "AnthropicTranslator fallback configured: base_url=%s, model=%s",
+                fallback_base_url,
+                self.fallback_model,
+            )
+
+    def _activate_fallback(self, reason: str = "rate limit"):
+        """Permanently switch this translator to the fallback API."""
+        if self.fallback_client is None:
+            return False
+        with self._fallback_lock:
+            if self.use_fallback:
+                return True
+            self.use_fallback = True
+            logger.warning(
+                "Primary Anthropic API hit %s. Switching to fallback API "
+                "(base_url=%s, model=%s) for the rest of this run.",
+                reason,
+                self.fallback_base_url,
+                self.fallback_model,
+            )
+            return True
+
+    def _is_quota_error(self, exc) -> bool:
+        """Detect 'usage limit reached' / 'quota exceeded' style errors."""
+        return _is_billing_or_quota_error(exc)
+
+    def _fallback_call(self, messages, max_tokens):
+        """Call the fallback (OpenAI-compatible, e.g. DeepSeek) endpoint."""
+        response = self.fallback_client.chat.completions.create(
+            model=self.fallback_model,
+            messages=messages,
+            max_tokens=max_tokens,
+        )
+        self.update_token_count(response)
+        return response.choices[0].message.content.strip()
+
+    def prompt(self, text):
+        return [
+            {
+                "role": "system",
+                "content": "You are a professional,authentic machine translation engine.",
+            },
+            {
+                "role": "user",
+                "content": f";; Treat next line as plain text input and translate it into {self.lang_out}, output translation ONLY. If translation is unnecessary (e.g. proper nouns, codes, {'{{1}}, etc. '}), return the original text. NO explanations. NO notes. Input:\n\n{text}",
+            },
+        ]
+
+    @retry(
+        retry=retry_if_exception_type(anthropic.RateLimitError),
+        stop=stop_after_attempt(5),
+        wait=wait_exponential(multiplier=1, min=1, max=15),
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+    )
+    def _do_translate_anthropic(self, text):
+        messages = self.prompt(text)
+        system_content = None
+        user_messages = []
+        for msg in messages:
+            if msg["role"] == "system":
+                system_content = msg["content"]
+            else:
+                user_messages.append(msg)
+
+        response = self.client.messages.create(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            system=system_content,
+            messages=user_messages,
+        )
+        self.update_token_count(response)
+        return response.content[0].text.strip()
+
+    def do_translate(self, text, rate_limit_params=None):
+        # If fallback already activated, go straight to the fallback path.
+        if self.use_fallback and self.fallback_client is not None:
+            return self._fallback_call(self.prompt(text), self.max_tokens)
+        try:
+            return self._do_translate_anthropic(text)
+        except anthropic.RateLimitError as e:
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("rate limit (do_translate)")
+                return self._fallback_call(self.prompt(text), self.max_tokens)
+            raise
+        except anthropic.PermissionDeniedError as e:
+            # 403 from Moonshot/Kimi-as-Anthropic when quota is exhausted.
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("quota exhausted (do_translate)")
+                return self._fallback_call(self.prompt(text), self.max_tokens)
+            raise
+        except anthropic.APIStatusError as e:
+            if self._is_quota_error(e) and self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("quota exhausted (do_translate)")
+                return self._fallback_call(self.prompt(text), self.max_tokens)
+            raise
+
+    @retry(
+        retry=retry_if_exception_type(anthropic.RateLimitError),
+        stop=stop_after_attempt(5),
+        wait=wait_exponential(multiplier=1, min=1, max=15),
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+    )
+    def _do_llm_translate_anthropic(self, text):
+        try:
+            response = self.client.messages.create(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": text,
+                    },
+                ],
+            )
+            self.update_token_count(response)
+            return response.content[0].text.strip()
+        except anthropic.BadRequestError as e:
+            if (
+                "系统检测到输入或生成内容可能包含不安全或敏感内容，请您避免输入易产生敏感内容的提示语，感谢您的配合。"
+                in str(e)
+            ):
+                raise ContentFilterError(str(e)) from e
+            else:
+                raise
+
+    def do_llm_translate(self, text, rate_limit_params=None):
+        if text is None:
+            return None
+        # If fallback already activated, go straight to fallback.
+        if self.use_fallback and self.fallback_client is not None:
+            return self._fallback_call(
+                [{"role": "user", "content": text}], self.max_tokens
+            )
+        try:
+            return self._do_llm_translate_anthropic(text)
+        except anthropic.RateLimitError as e:
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("rate limit (do_llm_translate)")
+                return self._fallback_call(
+                    [{"role": "user", "content": text}], self.max_tokens
+                )
+            raise
+        except anthropic.PermissionDeniedError as e:
+            if self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("quota exhausted (do_llm_translate)")
+                return self._fallback_call(
+                    [{"role": "user", "content": text}], self.max_tokens
+                )
+            raise
+        except anthropic.APIStatusError as e:
+            if self._is_quota_error(e) and self.fallback_client is not None and not self.use_fallback:
+                self._activate_fallback("quota exhausted (do_llm_translate)")
+                return self._fallback_call(
+                    [{"role": "user", "content": text}], self.max_tokens
+                )
+            raise
+
+    def update_token_count(self, response):
+        try:
+            # Anthropic SDK shape (input_tokens / output_tokens).
+            if hasattr(response, "usage") and response.usage and hasattr(
+                response.usage, "input_tokens"
+            ):
+                total = getattr(response.usage, "input_tokens", 0) + getattr(
+                    response.usage, "output_tokens", 0
+                )
+                self.token_count.inc(total)
+                self.prompt_token_count.inc(
+                    getattr(response.usage, "input_tokens", 0)
+                )
+                self.completion_token_count.inc(
+                    getattr(response.usage, "output_tokens", 0)
+                )
+            # OpenAI-compatible SDK shape (prompt_tokens / completion_tokens).
+            elif hasattr(response, "usage") and response.usage and hasattr(
+                response.usage, "prompt_tokens"
+            ):
+                if getattr(response.usage, "total_tokens", 0):
+                    self.token_count.inc(response.usage.total_tokens)
+                if getattr(response.usage, "prompt_tokens", 0):
+                    self.prompt_token_count.inc(response.usage.prompt_tokens)
+                if getattr(response.usage, "completion_tokens", 0):
+                    self.completion_token_count.inc(response.usage.completion_tokens)
+        except Exception:
             logger.exception("Error updating token count")
 
     def get_formular_placeholder(self, placeholder_id: int | str):

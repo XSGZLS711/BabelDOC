@@ -977,7 +977,10 @@ class ILTranslator:
             getattr(translate_input, "original_placeholder_tokens", None),
         )
         text = translate_input.unicode
-        if len(text) < self.translation_config.min_text_length:
+        if (
+            len(text) < self.translation_config.min_text_length
+            and not paragraph.force_translate
+        ):
             logger.debug(
                 f"Text too short to translate, skip. Text: {text}. Paragraph id: {paragraph.debug_id}."
             )

@@ -25,6 +25,7 @@ dependencies = [
     "onnx>=1.18.0",
     "onnxruntime>=1.16.1",
     "openai>=1.59.3",
+    "anthropic>=0.40.0",
     "orjson>=3.10.14",
     "charset-normalizer >= 2.0.0",
     "cryptography >= 36.0.0",
@@ -55,6 +56,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+desktop = ["pyside6>=6.8,<7"]
 directml = ["onnxruntime-directml>=1.16.1"]
 cuda = ["onnxruntime-gpu>=1.16.1"]
 memray = ["memray>=1.17.1"]
@@ -65,6 +67,7 @@ Issues = "https://github.com/funstory-ai/BabelDOC/issues"
 
 [project.scripts]
 babeldoc = "babeldoc.main:cli"
+babeldoc-desktop = "babeldoc.gui.main:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -182,6 +185,9 @@ version_pattern = "MAJOR.MINOR.PATCH[.PYTAGNUM]"
 
 [tool.uv.sources]
 yadt = { path = ".", editable = true }
+# The macOS 14 wheel fails to load PROPACK on macOS 27. Keep Python 3.10
+# on the official macOS 12 wheel, verified with PROPACK and scikit-image.
+scipy = { url = "https://files.pythonhosted.org/packages/a0/6e/0c3bf90fae0e910c274db43304ebe25a6b391327f3f10b5dcc638c090795/scipy-1.15.3-cp310-cp310-macosx_12_0_arm64.whl", marker = "sys_platform == 'darwin' and platform_machine == 'arm64' and python_version == '3.10'" }
 
 [tool.pyright]
 pythonVersion = "3.10"

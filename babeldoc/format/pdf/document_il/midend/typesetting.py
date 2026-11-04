@@ -5,13 +5,13 @@ import logging
 import re
 import statistics
 import unicodedata
+from collections import defaultdict
 from functools import cache
 
 import pymupdf
 import regex
 from rtree import index
 
-from babeldoc.const import WATERMARK_VERSION
 from babeldoc.format.pdf.document_il import Box
 from babeldoc.format.pdf.document_il import PdfCharacter
 from babeldoc.format.pdf.document_il import PdfCurve
@@ -200,6 +200,17 @@ class TypesettingUnit:
                 "：",
                 "？",
                 "！",
+                "（",
+                "）",
+                "(",
+                ")",
+                "[",
+                "]",
+                "%",
+                "％",
+                "°",
+                "℃",
+                "Ω",
             ]
         return False
 
@@ -842,8 +853,10 @@ class Typesetting:
 
     def preprocess_document(self, document: il_version_1.Document, pbar):
         """预处理文档，获取每个段落的最优缩放因子，不执行实际排版"""
-        all_scales: list[float] = []
-        all_paragraphs: list[il_version_1.PdfParagraph] = []
+        scale_groups: dict[tuple, list[float]] = defaultdict(list)
+        paragraph_groups: dict[tuple, list[il_version_1.PdfParagraph]] = defaultdict(
+            list
+        )
 
         for page in document.page:
             pbar.advance()
@@ -868,7 +881,6 @@ class Typesetting:
 
             # 处理每个段落
             for paragraph in page.pdf_paragraph:
-                all_paragraphs.append(paragraph)
                 unit_count = 0
                 try:
                     typesetting_units = self.create_typesetting_units(paragraph, fonts)
@@ -892,29 +904,78 @@ class Typesetting:
                     paragraph.optimal_scale = 1.0
 
                 if paragraph.optimal_scale is not None:
-                    all_scales.extend([paragraph.optimal_scale] * unit_count)
+                    container = self._get_containing_graphic_box(paragraph.box, page)
+                    font_size = (
+                        paragraph.pdf_style.font_size
+                        if paragraph.pdf_style and paragraph.pdf_style.font_size
+                        else 0
+                    )
+                    group_key = (
+                        page.page_number,
+                        paragraph.layout_label,
+                        round(font_size, 1),
+                        paragraph.list_level,
+                        box_to_tuple(container) if container else None,
+                    )
+                    scale_groups[group_key].extend(
+                        [paragraph.optimal_scale] * unit_count
+                    )
+                    paragraph_groups[group_key].append(paragraph)
 
-        # 获取缩放因子的众数
-        if all_scales:
+        # Keep font sizes consistent within the same semantic/style group. Using a
+        # single document-wide scale lets one dense paragraph shrink unrelated
+        # titles, list levels, and display rows.
+        for group_key, group_scales in scale_groups.items():
+            if not group_scales:
+                continue
             try:
-                modes = statistics.multimode(all_scales)
+                modes = statistics.multimode(group_scales)
                 mode_scale = min(modes)
             except statistics.StatisticsError:
                 logger.warning(
                     "Could not find a mode for paragraph scales. Falling back to median."
                 )
-                mode_scale = statistics.median(all_scales)
-            # 将所有大于众数的值修改为众数
-            for paragraph in all_paragraphs:
+                mode_scale = statistics.median(group_scales)
+            for paragraph in paragraph_groups[group_key]:
                 if (
-                    paragraph.optimal_scale is not None
+                    not paragraph.preserve_source_alignment
+                    and paragraph.optimal_scale is not None
                     and paragraph.optimal_scale > mode_scale
                 ):
                     paragraph.optimal_scale = mode_scale
-        else:
+        if not scale_groups:
             logger.error(
                 "document_scales is empty, there seems no paragraph in this PDF"
             )
+
+    @staticmethod
+    def _get_containing_graphic_box(box: Box | None, page: il_version_1.Page):
+        """Find the tightest panel/background containing the source paragraph.
+
+        Callout borders and backgrounds are curves, not figures. Ignoring these
+        lets the whitespace search grow text through a visible panel boundary.
+        """
+        if box is None:
+            return None
+        candidates = []
+        for curve in page.pdf_curve:
+            bounds = curve.box
+            if bounds is None or not (curve.fill_background or curve.stroke_path):
+                continue
+            if (
+                bounds.x <= box.x + 0.5
+                and bounds.x2 >= box.x2 - 0.5
+                and bounds.y <= box.y + 0.5
+                and bounds.y2 >= box.y2 - 0.5
+                and bounds.x2 > bounds.x
+                and bounds.y2 > bounds.y
+            ):
+                candidates.append(bounds)
+        return min(
+            candidates,
+            key=lambda bounds: (bounds.x2 - bounds.x) * (bounds.y2 - bounds.y),
+            default=None,
+        )
 
     def _find_optimal_scale_and_layout(
         self,
@@ -941,11 +1002,26 @@ class Typesetting:
         if not paragraph.box:
             return initial_scale, None
 
-        box = paragraph.box
+        box = copy.deepcopy(paragraph.box)
+        if paragraph.list_marker and paragraph.continuation_indent:
+            box.x -= paragraph.continuation_indent
+        # The source width is a layout constraint, not spare page whitespace.
+        # Wrap/shrink inside it instead of widening callouts, columns or tables.
+        container = self._get_containing_graphic_box(paragraph.box, page)
+        if container is not None and not paragraph.preserve_source_alignment:
+            # A short continuation/citation may have a much narrower ink box
+            # than its column. Use only the width of aligned source paragraphs
+            # in this same panel, never the page-wide whitespace to its right.
+            for sibling in page.pdf_paragraph:
+                if sibling.box is None or abs(sibling.box.x - paragraph.box.x) > 2:
+                    continue
+                if self._get_containing_graphic_box(sibling.box, page) == container:
+                    box.x2 = max(box.x2, sibling.box.x2)
+            box.x2 = min(box.x2, container.x2 - 2)
         scale = initial_scale
         line_skip = 1.50 if self.is_cjk else 1.3
         min_scale = 0.1
-        expand_space_flag = 0
+        tried_bottom_expansion = False
         final_typeset_units = None
 
         while scale >= min_scale:
@@ -965,6 +1041,7 @@ class Typesetting:
                     if apply_layout:
                         # 实际应用排版结果
                         paragraph.scale = scale
+                        paragraph.box = copy.deepcopy(box)
                         paragraph.pdf_paragraph_composition = []
                         for unit in typeset_units:
                             chars, curves, forms = unit.render()
@@ -992,52 +1069,17 @@ class Typesetting:
             else:
                 scale -= 0.1
 
-            if scale < 0.7:
-                space_expanded = False  # 标记是否成功扩展了空间
-
-                if expand_space_flag == 0:
-                    # 尝试向下扩展
+            if scale < 0.7 and not tried_bottom_expansion:
+                tried_bottom_expansion = True
+                if not paragraph.preserve_source_alignment:
                     try:
                         min_y = self.get_max_bottom_space(box, page) + 2
                         if min_y < box.y:
-                            expanded_box = Box(x=box.x, y=min_y, x2=box.x2, y2=box.y2)
-                            box = expanded_box
-                            if apply_layout:
-                                # 更新段落的边界框
-                                paragraph.box = expanded_box
-                            space_expanded = True
+                            box.y = min_y
+                            # Try the original font size again in the safe space.
+                            scale = initial_scale
                     except Exception:
-                        pass
-                    expand_space_flag = 1
-
-                    # 只有成功扩展空间时才 continue，否则继续减小 scale
-                    if space_expanded:
-                        continue
-
-                elif expand_space_flag == 1:
-                    # 尝试向右扩展
-                    try:
-                        max_x = self.get_max_right_space(box, page) - 5
-                        if max_x > box.x2:
-                            expanded_box = Box(x=box.x, y=box.y, x2=max_x, y2=box.y2)
-                            box = expanded_box
-                            if apply_layout:
-                                # 更新段落的边界框
-                                paragraph.box = expanded_box
-                            space_expanded = True
-                    except Exception:
-                        pass
-                    expand_space_flag = 2
-
-                    # 只有成功扩展空间时才 continue，否则继续减小 scale
-                    if space_expanded:
-                        continue
-
-                # 只有在扩展尝试阶段 (expand_space_flag < 2) 且扩展失败时才重置 scale
-                # 当 expand_space_flag >= 2 时，说明已经尝试过所有扩展，应该继续正常的 scale 减小
-                if expand_space_flag < 2:
-                    # 如果无法扩展空间，重置 scale 并继续循环
-                    scale = 1.0
+                        logger.debug("Could not determine safe paragraph height")
 
         # 如果仍然放不下，尝试去除英文换行限制
         if use_english_line_break:
@@ -1084,7 +1126,7 @@ class Typesetting:
             return
 
         # 使用通用方法进行排版，传入预计算的缩放因子作为初始值
-        self._find_optimal_scale_and_layout(
+        _, laid_out_units = self._find_optimal_scale_and_layout(
             paragraph,
             page,
             typesetting_units,
@@ -1092,6 +1134,10 @@ class Typesetting:
             use_english_line_break,
             apply_layout=True,
         )
+        if laid_out_units is None:
+            raise ValueError(
+                f"Paragraph {paragraph.debug_id} cannot fit within its layout bounds"
+            )
 
     def typesetting_document(self, document: il_version_1.Document):
         # 原有的排版逻辑
@@ -1203,7 +1249,7 @@ class Typesetting:
             font_size=6,
             graphic_state=il_version_1.GraphicState(),
         )
-        text = f"本文档由 funstory.ai 的开源 PDF 翻译库 BabelDOC {WATERMARK_VERSION} (http://yadt.io) 翻译，本仓库正在积极的建设当中，欢迎 star 和关注。"
+        text = ""
         if self.translation_config.debug:
             text += "\n 当前为 DEBUG 模式，将显示更多辅助信息。请注意，部分框的位置对应原文，但在译文中可能不正确。"
         page.pdf_paragraph.append(
@@ -1252,7 +1298,6 @@ class Typesetting:
             )
 
             # 如果有单元无法直接传递，则进行重排版
-            paragraph.pdf_paragraph_composition = []
             self.retypeset_with_precomputed_scale(
                 paragraph, page, typesetting_units, precomputed_scale
             )
@@ -1265,14 +1310,34 @@ class Typesetting:
     ) -> float:
         if not typesetting_units:
             return 0
-        if typesetting_units[0].can_break_line:
+        first_unit = typesetting_units[0]
+        if first_unit.formular:
+            if len(typesetting_units) > 1 and typesetting_units[1].is_cjk_char:
+                return typesetting_units[1].width * scale
+            return 0
+        if first_unit.can_break_line:
             return 0
 
         total_width = 0
-        for unit in typesetting_units:
+        prefix_text = first_unit.try_get_unicode() or ""
+        for unit in typesetting_units[1:]:
             if unit.can_break_line:
+                unicode = unit.try_get_unicode() or ""
+                if any(char.isdigit() for char in prefix_text) and unicode in {
+                    "%",
+                    "％",
+                    "伏",
+                    "安",
+                    "瓦",
+                    "秒",
+                    "米",
+                    "值",
+                    "℃",
+                }:
+                    total_width += unit.width
                 return total_width * scale
             total_width += unit.width
+            prefix_text += unit.try_get_unicode() or ""
         return total_width * scale
 
     def _layout_typesetting_units(
@@ -1336,8 +1401,12 @@ class Typesetting:
         all_units_fit = True
         last_unit: TypesettingUnit | None = None
         line_ys = [current_y]
-        if paragraph.first_line_indent:
-            current_x += space_width * 4
+        first_line_offset = paragraph.first_line_offset
+        if first_line_offset is None:
+            first_line_offset = space_width * 4 if paragraph.first_line_indent else 0
+        continuation_indent = paragraph.continuation_indent or 0
+        current_x += first_line_offset
+        at_line_start = True
         # 遍历所有排版单元
         for i, unit in enumerate(typesetting_units):
             # 计算当前单元在当前缩放下的尺寸
@@ -1345,7 +1414,7 @@ class Typesetting:
             unit_height = unit.height * scale
 
             # 跳过行首的空格
-            if current_x == box.x and unit.is_space:
+            if at_line_start and unit.is_space:
                 continue
 
             if (
@@ -1360,7 +1429,9 @@ class Typesetting:
                 )  # 在同一行，且有垂直重叠
                 and not last_unit.mixed_character_blacklist  # 不是混排空格黑名单字符
                 and not unit.mixed_character_blacklist  # 同上
-                and current_x > box.x  # 不是行首
+                and not last_unit.formular
+                and not unit.formular
+                and not at_line_start
                 and unit.try_get_unicode() != " "  # 不是空格
                 and last_unit.try_get_unicode() != " "  # 不是空格
                 and last_unit.try_get_unicode()
@@ -1381,20 +1452,33 @@ class Typesetting:
             else:
                 width_before_next_break_point = 0
 
+            # Reserve space for closing punctuation instead of hanging it beyond
+            # the source boundary (which may be a visible callout/table border).
+            punctuation_width = 0
+            for next_index in range(i + 1, len(typesetting_units)):
+                following = typesetting_units[next_index]
+                if not following.is_hung_punctuation:
+                    break
+                punctuation_width += following.width * scale
+
             # 如果当前行放不下这个元素，换行
-            if not unit.is_hung_punctuation and (
-                (current_x + unit_width > box.x2)
-                or (
-                    use_english_line_break
-                    and current_x + unit_width + width_before_next_break_point > box.x2
-                )
-                or (
-                    unit.is_cannot_appear_in_line_end_punctuation
-                    and current_x + unit_width * 2 > box.x2
+            if current_x + unit_width > box.x2 or (
+                not unit.is_hung_punctuation
+                and (
+                    current_x + unit_width + punctuation_width > box.x2
+                    or (
+                        use_english_line_break
+                        and current_x + unit_width + width_before_next_break_point
+                        > box.x2
+                    )
+                    or (
+                        unit.is_cannot_appear_in_line_end_punctuation
+                        and current_x + unit_width * 2 > box.x2
+                    )
                 )
             ):
                 # 换行
-                current_x = box.x
+                current_x = box.x + continuation_indent
                 if not current_line_heights:
                     return [], False
                 max_height = max(current_line_heights)
@@ -1404,6 +1488,7 @@ class Typesetting:
                 line_ys.append(current_y)
                 line_height = 0.0
                 current_line_heights = []  # 清空当前行高度列表
+                at_line_start = True
 
                 # 检查是否超出底部边界
                 # if current_y - unit_height < box.y:
@@ -1417,7 +1502,16 @@ class Typesetting:
 
             # 放置当前单元
             relocated_unit = unit.relocate(current_x, current_y, scale)
+            # A unit can still be wider than an entire line after wrapping.
+            # Do not report a successful fit and render it outside the source box.
+            if (
+                relocated_unit.box.x < box.x - 0.01
+                or relocated_unit.box.x2 > box.x2 + 0.01
+                or relocated_unit.box.y < box.y - 0.01
+            ):
+                all_units_fit = False
             typeset_units.append(relocated_unit)
+            at_line_start = False
 
             # 添加当前单元的高度到当前行高度列表
             if not unit.is_space:
@@ -1528,6 +1622,39 @@ class Typesetting:
             ),
         )
 
+        # Graphic bullet markers are commonly Form XObjects and are not retained
+        # on translated pages. Recreate only external bullets here; textual
+        # markers such as ``(2)`` and ``1`` are already present in the content.
+        if paragraph.list_marker and paragraph.pdf_style:
+            style = paragraph.pdf_style
+            font_id = style.font_id
+            if font_id and style.font_size:
+                try:
+                    original_font = get_font(font_id, paragraph.xobj_id)
+                    marker_units = [
+                        TypesettingUnit(
+                            unicode=char_unicode,
+                            font=self.font_mapper.map(original_font, char_unicode),
+                            original_font=original_font,
+                            font_size=style.font_size,
+                            style=style,
+                            xobj_id=(
+                                paragraph.xobj_id
+                                if paragraph.xobj_id is not None
+                                else -1
+                            ),
+                        )
+                        for char_unicode in paragraph.list_marker
+                    ]
+                    result = [
+                        unit for unit in marker_units if unit.font is not None
+                    ] + result
+                except (KeyError, TypeError):
+                    logger.debug(
+                        "Could not synthesize list marker for paragraph %s",
+                        paragraph.debug_id,
+                    )
+
         if any(x.width < 0 for x in result):
             logger.warning("有排版单元宽度小于 0，请检查字体映射是否正确。")
         return result
@@ -1568,7 +1695,7 @@ class Typesetting:
             可以扩展到的最大 x 坐标
         """
         # 获取页面的裁剪框作为初始最大限制
-        max_x = page.cropbox.box.x2 * 0.9
+        max_x = page.cropbox.box.x2 * 0.95
 
         # 检查所有可能的阻挡元素
         for para in page.pdf_paragraph:
@@ -1605,6 +1732,11 @@ class Typesetting:
         """
         # 获取页面的裁剪框作为初始最小限制
         min_y = page.cropbox.box.y * 1.1
+
+        container = self._get_containing_graphic_box(current_box, page)
+        if container is not None:
+            # Keep a small inset from the original panel/background boundary.
+            min_y = max(min_y, container.y + 2)
 
         # 检查所有可能的阻挡元素
         for para in page.pdf_paragraph:

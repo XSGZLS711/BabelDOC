@@ -426,6 +426,33 @@ async def async_translate(translation_config: TranslationConfig):
         report_interval=translation_config.report_interval,
     ) as pm:
         future = loop.run_in_executor(None, do_translate, pm, translation_config)
+
+        def ensure_terminal_event(completed_future: asyncio.Future) -> None:
+            """Guarantee that every completed worker wakes the async consumer."""
+            finish_event.set()
+            if callback.finished:
+                return
+            if completed_future.cancelled():
+                callback.finished_callback(
+                    type="error",
+                    error=CancelledError(),
+                )
+                return
+            error = completed_future.exception()
+            if error is not None:
+                callback.finished_callback(
+                    type="error",
+                    error=error,
+                )
+                return
+            callback.finished_callback(
+                type="finish",
+                translate_result=completed_future.result(),
+            )
+
+        # Progress callbacks are advisory. The executor future is the authoritative
+        # completion signal, including when a final callback is accidentally lost.
+        future.add_done_callback(ensure_terminal_event)
         try:
             async for event in callback:
                 event = event.kwargs

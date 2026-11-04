@@ -71,8 +71,13 @@ class OnnxModel(DocLayoutModel):
                 if re.match(r"cpu", provider, re.IGNORECASE):
                     logger.info(f"Available Provider: {provider}")
                     providers.append(provider)
+        session_options = onnxruntime.SessionOptions()
+        # CoreML reports unsupported nodes that ONNX Runtime safely routes to CPU.
+        # Keep genuine runtime errors visible without flooding the terminal.
+        session_options.log_severity_level = 3
         self.model = onnxruntime.InferenceSession(
             model.SerializeToString(),
+            sess_options=session_options,
             providers=providers,
         )
         self.lock = threading.Lock()

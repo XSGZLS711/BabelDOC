@@ -154,6 +154,13 @@
       <xs:attribute name="optimal_scale" type="xs:float"/>
       <xs:attribute name="vertical" type="xs:boolean"/>
       <xs:attribute name="FirstLineIndent" type="xs:boolean"/>
+      <xs:attribute name="firstLineOffset" type="xs:float"/>
+      <xs:attribute name="continuationIndent" type="xs:float"/>
+      <xs:attribute name="listItem" type="xs:boolean"/>
+      <xs:attribute name="listLevel" type="xs:int"/>
+      <xs:attribute name="listMarker" type="xs:string"/>
+      <xs:attribute name="forceTranslate" type="xs:boolean"/>
+      <xs:attribute name="preserveSourceAlignment" type="xs:boolean"/>
       <xs:attribute name="debug_id" type="xs:string"/>
       <xs:attribute name="layout_label" type="xs:string"/>
       <xs:attribute name="layout_id" type="xs:int"/>

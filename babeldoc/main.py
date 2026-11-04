@@ -12,6 +12,7 @@ import tqdm
 from rich.progress import BarColumn
 from rich.progress import MofNCompleteColumn
 from rich.progress import Progress
+from rich.progress import TaskProgressColumn
 from rich.progress import TextColumn
 from rich.progress import TimeElapsedColumn
 from rich.progress import TimeRemainingColumn
@@ -22,6 +23,7 @@ from babeldoc.const import enable_process_pool
 from babeldoc.format.pdf.translation_config import TranslationConfig
 from babeldoc.format.pdf.translation_config import WatermarkOutputMode
 from babeldoc.glossary import Glossary
+from babeldoc.translator.translator import AnthropicTranslator
 from babeldoc.translator.translator import OpenAITranslator
 from babeldoc.translator.translator import set_translate_rate_limiter
 
@@ -53,6 +55,11 @@ def create_parser():
         "--debug",
         action="store_true",
         help="Use debug logging level.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Show one compact progress line and only actionable warnings.",
     )
     parser.add_argument(
         "--warmup",
@@ -391,6 +398,11 @@ def create_parser():
         action="store_true",
         help="Use OpenAI translator.",
     )
+    service_group.add_argument(
+        "--anthropic",
+        action="store_true",
+        help="Use Anthropic (Claude) translator.",
+    )
     service_group = parser.add_argument_group(
         "Translation - OpenAI Options",
         description="OpenAI specific options",
@@ -408,6 +420,21 @@ def create_parser():
         "--openai-api-key",
         "-k",
         help="The API key for the OpenAI API.",
+    )
+    service_group.add_argument(
+        "--openai-fallback-base-url",
+        default=None,
+        help="Base URL for a fallback OpenAI-compatible API (e.g. DeepSeek). Used automatically when the primary API hits rate-limit or billing/quota errors.",
+    )
+    service_group.add_argument(
+        "--openai-fallback-api-key",
+        default=None,
+        help="API key for the fallback OpenAI-compatible API. When set together with --openai-fallback-base-url, the translator switches to this API on rate-limit or billing/quota errors.",
+    )
+    service_group.add_argument(
+        "--openai-fallback-model",
+        default=None,
+        help="Model name for the fallback API. Defaults to --openai-model when unset.",
     )
     service_group.add_argument(
         "--openai-term-extraction-model",
@@ -455,6 +482,45 @@ def create_parser():
         help="Reasoning string for the OpenAI term extraction translator. If not set, no reasoning field is sent for term extraction requests.",
     )
 
+    service_group = parser.add_argument_group(
+        "Translation - Anthropic Options",
+        description="Anthropic specific options",
+    )
+    service_group.add_argument(
+        "--anthropic-model",
+        default="claude-3-5-sonnet-20241022",
+        help="The Anthropic model to use for translation.",
+    )
+    service_group.add_argument(
+        "--anthropic-base-url",
+        help="The base URL for the Anthropic API.",
+    )
+    service_group.add_argument(
+        "--anthropic-api-key",
+        help="The API key for the Anthropic API.",
+    )
+    service_group.add_argument(
+        "--anthropic-term-extraction-model",
+        default=None,
+        help="Anthropic model to use for automatic term extraction. Defaults to --anthropic-model when unset.",
+    )
+    service_group.add_argument(
+        "--anthropic-term-extraction-base-url",
+        default=None,
+        help="Base URL for the Anthropic API used during automatic term extraction. Falls back to --anthropic-base-url when unset.",
+    )
+    service_group.add_argument(
+        "--anthropic-term-extraction-api-key",
+        default=None,
+        help="API key for the Anthropic API used during automatic term extraction. Falls back to --anthropic-api-key when unset.",
+    )
+    service_group.add_argument(
+        "--anthropic-max-tokens",
+        type=int,
+        default=2048,
+        help="Maximum tokens for Anthropic responses (default: 2048).",
+    )
+
     return parser
 
 
@@ -464,6 +530,8 @@ async def main():
 
     if args.debug:
         logging.getLogger().setLevel(logging.DEBUG)
+    elif args.quiet:
+        logging.getLogger().setLevel(logging.WARNING)
 
     if args.generate_offline_assets:
         babeldoc.assets.assets.generate_offline_assets_package(
@@ -485,12 +553,16 @@ async def main():
         return
 
     # 验证翻译服务选择
-    if not args.openai:
-        parser.error("必须选择一个翻译服务：--openai")
+    if not args.openai and not args.anthropic:
+        parser.error("必须选择一个翻译服务：--openai 或 --anthropic")
 
     # 验证 OpenAI 参数
     if args.openai and not args.openai_api_key:
         parser.error("使用 OpenAI 服务时必须提供 API key")
+
+    # 验证 Anthropic 参数
+    if args.anthropic and not args.anthropic_api_key:
+        parser.error("使用 Anthropic 服务时必须提供 API key")
 
     if args.enable_process_pool:
         enable_process_pool()
@@ -500,6 +572,12 @@ async def main():
         translator_kwargs: dict[str, Any] = {}
         if args.openai_reasoning is not None:
             translator_kwargs["reasoning"] = args.openai_reasoning
+        if args.openai_fallback_api_key:
+            translator_kwargs["fallback_base_url"] = args.openai_fallback_base_url
+            translator_kwargs["fallback_api_key"] = args.openai_fallback_api_key
+            translator_kwargs["fallback_model"] = (
+                args.openai_fallback_model or args.openai_model
+            )
         translator = OpenAITranslator(
             lang_in=args.lang_in,
             lang_out=args.lang_out,
@@ -523,6 +601,18 @@ async def main():
                 term_translator_kwargs["reasoning"] = (
                     args.openai_term_extraction_reasoning
                 )
+            if args.openai_fallback_api_key:
+                term_translator_kwargs["fallback_base_url"] = (
+                    args.openai_fallback_base_url
+                )
+                term_translator_kwargs["fallback_api_key"] = (
+                    args.openai_fallback_api_key
+                )
+                term_translator_kwargs["fallback_model"] = (
+                    args.openai_fallback_model
+                    or args.openai_term_extraction_model
+                    or args.openai_model
+                )
             term_extraction_translator = OpenAITranslator(
                 lang_in=args.lang_in,
                 lang_out=args.lang_out,
@@ -534,6 +624,49 @@ async def main():
                 send_dashscope_header=args.send_dashscope_header,
                 send_temperature=not args.no_send_temperature,
                 **term_translator_kwargs,
+            )
+    elif args.anthropic:
+        anthropic_fallback_kwargs: dict[str, Any] = {}
+        # Reuse the --openai-fallback-* args because the fallback target
+        # (e.g. DeepSeek) is OpenAI-compatible regardless of whether the
+        # primary translator is OpenAI or Anthropic.
+        if args.openai_fallback_api_key:
+            anthropic_fallback_kwargs["fallback_base_url"] = (
+                args.openai_fallback_base_url
+            )
+            anthropic_fallback_kwargs["fallback_api_key"] = (
+                args.openai_fallback_api_key
+            )
+            anthropic_fallback_kwargs["fallback_model"] = (
+                args.openai_fallback_model or args.anthropic_model
+            )
+        translator = AnthropicTranslator(
+            lang_in=args.lang_in,
+            lang_out=args.lang_out,
+            model=args.anthropic_model,
+            base_url=args.anthropic_base_url,
+            api_key=args.anthropic_api_key,
+            ignore_cache=args.ignore_cache,
+            max_tokens=args.anthropic_max_tokens,
+            **anthropic_fallback_kwargs,
+        )
+        term_extraction_translator = translator
+        if (
+            args.anthropic_term_extraction_model
+            or args.anthropic_term_extraction_base_url
+            or args.anthropic_term_extraction_api_key
+        ):
+            term_extraction_translator = AnthropicTranslator(
+                lang_in=args.lang_in,
+                lang_out=args.lang_out,
+                model=args.anthropic_term_extraction_model or args.anthropic_model,
+                base_url=(
+                    args.anthropic_term_extraction_base_url or args.anthropic_base_url
+                ),
+                api_key=args.anthropic_term_extraction_api_key or args.anthropic_api_key,
+                ignore_cache=args.ignore_cache,
+                max_tokens=args.anthropic_max_tokens,
+                **anthropic_fallback_kwargs,
             )
     else:
         raise ValueError("Invalid translator type")
@@ -737,8 +870,9 @@ async def main():
         getattr(doc_layout_model, "init_font_mapper", nop)(config)
         # Create progress handler
         progress_context, progress_handler = create_progress_handler(
-            config, show_log=False
+            config, show_log=False, compact=args.quiet
         )
+        translate_result = None
 
         # 开始翻译
         with progress_context:
@@ -751,8 +885,23 @@ async def main():
                     break
                 if event["type"] == "finish":
                     result = event["translate_result"]
-                    logger.info(str(result))
+                    translate_result = result
+                    if not args.quiet:
+                        logger.info(str(result))
                     break
+        if args.quiet and translate_result is not None:
+            print("✅ Translation complete")
+            output_paths = (
+                translate_result.mono_pdf_path,
+                translate_result.dual_pdf_path,
+                translate_result.no_watermark_mono_pdf_path,
+                translate_result.no_watermark_dual_pdf_path,
+            )
+            seen_paths = set()
+            for output_path in output_paths:
+                if output_path and output_path not in seen_paths:
+                    print(f"📄 {output_path}")
+                    seen_paths.add(output_path)
         usage = config.term_extraction_token_usage
         total_term_extraction_total_tokens += usage["total_tokens"]
         total_term_extraction_prompt_tokens += usage["prompt_tokens"]
@@ -784,12 +933,15 @@ async def main():
 
 
 def create_progress_handler(
-    translation_config: TranslationConfig, show_log: bool = False
+    translation_config: TranslationConfig,
+    show_log: bool = False,
+    compact: bool = False,
 ):
     """Create a progress handler function based on the configuration.
 
     Args:
         translation_config: The translation configuration.
+        compact: Reuse one progress row instead of keeping every stage visible.
 
     Returns:
         A tuple of (progress_context, progress_handler), where progress_context is a context
@@ -797,6 +949,45 @@ def create_progress_handler(
         is a function that will be called with progress events.
     """
     if translation_config.use_rich_pbar:
+        if compact:
+            progress = Progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                TimeElapsedColumn(),
+            )
+            task_id = progress.add_task("Preparing", total=100)
+
+            def progress_handler(event):
+                event_type = event["type"]
+                if event_type in {
+                    "progress_start",
+                    "progress_update",
+                    "progress_end",
+                }:
+                    part_index = event.get("part_index")
+                    total_parts = event.get("total_parts")
+                    part_suffix = (
+                        f" ({part_index}/{total_parts})"
+                        if part_index is not None and total_parts is not None
+                        else ""
+                    )
+                    progress.update(
+                        task_id,
+                        completed=event.get("overall_progress", 0),
+                        description=f"{event['stage']}{part_suffix}",
+                        refresh=True,
+                    )
+                elif event_type == "finish":
+                    progress.update(
+                        task_id,
+                        completed=100,
+                        description="Complete",
+                        refresh=True,
+                    )
+
+            return progress, progress_handler
+
         progress = Progress(
             TextColumn("[progress.description]{task.description}"),
             BarColumn(),

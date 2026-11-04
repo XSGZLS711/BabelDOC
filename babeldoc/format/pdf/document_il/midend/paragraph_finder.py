@@ -1,6 +1,7 @@
 import logging
 import random
 import re
+from bisect import bisect_left
 
 import numpy as np
 
@@ -157,17 +158,29 @@ class ParagraphFinder:
         paragraph.vertical = chars[0].vertical
         paragraph.xobj_id = chars[0].xobj_id
 
-        paragraph.first_line_indent = False
-        if (
-            paragraph.pdf_paragraph_composition
-            and paragraph.pdf_paragraph_composition[0].pdf_line
-            and paragraph.pdf_paragraph_composition[0]
-            .pdf_line.pdf_character[0]
-            .visual_bbox.box.x
-            - paragraph.box.x
-            > 1
-        ):
-            paragraph.first_line_indent = True
+        lines = [
+            composition.pdf_line
+            for composition in paragraph.pdf_paragraph_composition
+            if composition.pdf_line and composition.pdf_line.box
+        ]
+        first_line_offset = 0.0
+        if lines:
+            first_line_offset = max(0.0, lines[0].box.x - paragraph.box.x)
+        paragraph.first_line_offset = first_line_offset
+        paragraph.first_line_indent = first_line_offset > 1
+
+        if paragraph.continuation_indent is None and lines:
+            if len(lines) > 1:
+                continuation_offsets = sorted(
+                    max(0.0, line.box.x - paragraph.box.x) for line in lines[1:]
+                )
+                paragraph.continuation_indent = continuation_offsets[
+                    len(continuation_offsets) // 2
+                ]
+            else:
+                paragraph.continuation_indent = (
+                    self._explicit_list_marker_indent(lines[0]) or 0.0
+                )
 
     def update_line_data(self, line: PdfLine):
         min_x = min(char.visual_bbox.box.x for char in line.pdf_character)
@@ -273,6 +286,12 @@ class ParagraphFinder:
             else:
                 current_formula_font_ids = page_level_formula_font_ids
             self._split_paragraph_into_lines(paragraph, current_formula_font_ids)
+            self._split_merged_physical_lines(paragraph)
+
+        # Preserve semantic structure before source line wraps are flattened for
+        # translation. A list item becomes its own paragraph; display-like formula
+        # rows keep their original anchors.
+        self._split_structural_paragraphs(page, paragraphs)
 
         # 第三步：处理段落中的空格
         for paragraph in paragraphs:
@@ -444,8 +463,18 @@ class ParagraphFinder:
         current_layout: Layout | None = None
         skip_chars = []
 
-        for char in page.pdf_character:
-            char_layout = get_character_layout(char, layout_index, layout_map)
+        char_layouts = [
+            get_character_layout(char, layout_index, layout_map)
+            for char in page.pdf_character
+        ]
+        self._repair_fragmented_line_layouts(
+            page,
+            layout_index,
+            layout_map,
+            char_layouts,
+        )
+
+        for char, char_layout in zip(page.pdf_character, char_layouts, strict=False):
             # Check if character is in any formula layout and set formula_layout_id
             char.formula_layout_id = is_character_in_formula_layout(
                 char, page, layout_index, layout_map
@@ -510,6 +539,269 @@ class ParagraphFinder:
         for para in paragraphs:
             self.update_paragraph_data(para)
         return paragraphs
+
+    def _repair_fragmented_line_layouts(
+        self,
+        page: Page,
+        layout_index,
+        layout_map,
+        char_layouts: list[Layout | None],
+    ) -> None:
+        """Attach orphaned line-edge characters to the surrounding text layout.
+
+        ``fallback_line`` layouts are generated from extracted characters and are
+        intended to recover text missed by the document-layout model. Treating each
+        fallback line as an independent semantic layout can split a word at a model
+        box boundary (for example, ``eviden`` + ``ce``). The short suffix is then
+        skipped by ``min_text_length`` and rendered in the source language.
+
+        The layout model can also emit a large text box plus smaller, heavily
+        overlapping text boxes. Characters at the edge of a physical line may then
+        switch between two ``plain text`` layout IDs, producing the same short,
+        untranslated fragment even though neither selected layout is a fallback.
+
+        For every generated fallback line, this method lets characters whose chosen
+        layout is ``fallback_line`` inherit the nearest non-fallback text layout on
+        the same physical line and in the same XObject. Pure fallback lines are left
+        unchanged, and multiple semantic regions on one line are resolved by nearest
+        horizontal character rather than by a page-wide dominant layout. It then
+        merges a short run at either edge into its adjacent run only when the two
+        source layout boxes substantially overlap. This keeps genuine columns and
+        independent text regions separate.
+        """
+
+        fallback_line_members: dict[int, list[int]] = {}
+
+        for char_index, char in enumerate(page.pdf_character):
+            char_box = char.visual_bbox.box
+            candidate_ids = layout_index.intersection(
+                (char_box.x, char_box.y, char_box.x2, char_box.y2)
+            )
+            best_fallback_id = None
+            best_coverage = 0.0
+            for candidate_id in candidate_ids:
+                layout = layout_map[candidate_id]
+                if layout.class_name != "fallback_line":
+                    continue
+                coverage = calculate_iou_for_boxes(char_box, layout.box)
+                if coverage > best_coverage:
+                    best_fallback_id = layout.id
+                    best_coverage = coverage
+
+            if best_fallback_id is not None:
+                fallback_line_members.setdefault(best_fallback_id, []).append(
+                    char_index
+                )
+
+        for member_indices in fallback_line_members.values():
+            semantic_characters_by_xobj: dict[
+                int | None, list[tuple[float, Layout]]
+            ] = {}
+            for char_index in member_indices:
+                layout = char_layouts[char_index]
+                if not is_text_layout(layout) or layout.name == "fallback_line":
+                    continue
+                char = page.pdf_character[char_index]
+                box = char.visual_bbox.box
+                center_x = (box.x + box.x2) / 2
+                semantic_characters_by_xobj.setdefault(char.xobj_id, []).append(
+                    (center_x, layout)
+                )
+
+            semantic_centers_by_xobj: dict[int | None, list[float]] = {}
+            for semantic_characters in semantic_characters_by_xobj.values():
+                semantic_characters.sort(key=lambda item: item[0])
+            for xobj_id, semantic_characters in semantic_characters_by_xobj.items():
+                semantic_centers_by_xobj[xobj_id] = [
+                    item[0] for item in semantic_characters
+                ]
+
+            for char_index in member_indices:
+                layout = char_layouts[char_index]
+                if layout is None or layout.name != "fallback_line":
+                    continue
+
+                char = page.pdf_character[char_index]
+                semantic_characters = semantic_characters_by_xobj.get(char.xobj_id)
+                if not semantic_characters:
+                    continue
+
+                box = char.visual_bbox.box
+                center_x = (box.x + box.x2) / 2
+                centers = semantic_centers_by_xobj[char.xobj_id]
+                insertion_index = bisect_left(centers, center_x)
+                nearest_candidates = semantic_characters[
+                    max(0, insertion_index - 1) : insertion_index + 1
+                ]
+                nearest = min(
+                    nearest_candidates,
+                    key=lambda item: abs(item[0] - center_x),
+                )
+                char_layouts[char_index] = nearest[1]
+
+        self._merge_short_overlapping_edge_runs(
+            page,
+            fallback_line_members,
+            char_layouts,
+        )
+
+    def _merge_short_overlapping_edge_runs(
+        self,
+        page: Page,
+        fallback_line_members: dict[int, list[int]],
+        char_layouts: list[Layout | None],
+    ) -> None:
+        """Merge line-edge runs that would otherwise be skipped as too short."""
+
+        translation_config = getattr(self, "translation_config", None)
+        minimum_length = getattr(translation_config, "min_text_length", 5)
+        if minimum_length <= 1:
+            return
+
+        page_layout_by_id = {layout.id: layout for layout in page.page_layout}
+
+        for member_indices in fallback_line_members.values():
+            members_by_xobj: dict[int | None, list[int]] = {}
+            for char_index in member_indices:
+                char = page.pdf_character[char_index]
+                members_by_xobj.setdefault(char.xobj_id, []).append(char_index)
+
+            for line_indices in members_by_xobj.values():
+                line_indices.sort(
+                    key=lambda index: (
+                        page.pdf_character[index].visual_bbox.box.x,
+                        page.pdf_character[index].visual_bbox.box.x2,
+                    )
+                )
+
+                # A repair can expose another short edge run. Bound the loop by the
+                # number of characters so malformed input cannot make it cycle.
+                for _ in range(len(line_indices)):
+                    runs = self._build_layout_runs(line_indices, char_layouts)
+                    if len(runs) < 2:
+                        break
+
+                    repaired = self._merge_edge_run(
+                        page,
+                        runs[0],
+                        runs[1],
+                        char_layouts,
+                        page_layout_by_id,
+                        minimum_length,
+                        edge="left",
+                    )
+                    if not repaired:
+                        repaired = self._merge_edge_run(
+                            page,
+                            runs[-1],
+                            runs[-2],
+                            char_layouts,
+                            page_layout_by_id,
+                            minimum_length,
+                            edge="right",
+                        )
+                    if not repaired:
+                        break
+
+    @staticmethod
+    def _build_layout_runs(
+        line_indices: list[int],
+        char_layouts: list[Layout | None],
+    ) -> list[list[int]]:
+        runs: list[list[int]] = []
+        run_key = None
+        for char_index in line_indices:
+            layout = char_layouts[char_index]
+            key = None if layout is None else (layout.id, layout.name)
+            if not runs or key != run_key:
+                runs.append([char_index])
+                run_key = key
+            else:
+                runs[-1].append(char_index)
+        return runs
+
+    @staticmethod
+    def _run_text_length(page: Page, run: list[int]) -> int:
+        text = "".join(
+            page.pdf_character[char_index].char_unicode or "" for char_index in run
+        )
+        return len(text.strip())
+
+    def _merge_edge_run(
+        self,
+        page: Page,
+        edge_run: list[int],
+        neighbor_run: list[int],
+        char_layouts: list[Layout | None],
+        page_layout_by_id,
+        minimum_length: int,
+        edge: str,
+    ) -> bool:
+        edge_layout = char_layouts[edge_run[0]]
+        neighbor_layout = char_layouts[neighbor_run[0]]
+        if not is_text_layout(edge_layout) or not is_text_layout(neighbor_layout):
+            return False
+        if edge_layout.name != neighbor_layout.name:
+            return False
+
+        edge_length = self._run_text_length(page, edge_run)
+        neighbor_length = self._run_text_length(page, neighbor_run)
+        if edge_length >= minimum_length:
+            return False
+        if edge_length + neighbor_length < minimum_length:
+            return False
+
+        if edge == "left":
+            left_char = page.pdf_character[edge_run[-1]]
+            right_char = page.pdf_character[neighbor_run[0]]
+        else:
+            left_char = page.pdf_character[neighbor_run[-1]]
+            right_char = page.pdf_character[edge_run[0]]
+
+        left_box = left_char.visual_bbox.box
+        right_box = right_char.visual_bbox.box
+        gap = right_box.x - left_box.x2
+        max_height = max(
+            left_box.y2 - left_box.y,
+            right_box.y2 - right_box.y,
+        )
+        if gap > max(1.0, max_height * 0.75):
+            return False
+
+        edge_source_layout = page_layout_by_id.get(edge_layout.id)
+        neighbor_source_layout = page_layout_by_id.get(neighbor_layout.id)
+        if edge_source_layout is None or neighbor_source_layout is None:
+            return False
+        if (
+            self._overlap_ratio_over_smaller_layout(
+                edge_source_layout.box,
+                neighbor_source_layout.box,
+            )
+            < 0.5
+        ):
+            return False
+
+        for char_index in edge_run:
+            char_layouts[char_index] = neighbor_layout
+        return True
+
+    @staticmethod
+    def _overlap_ratio_over_smaller_layout(box1: Box, box2: Box) -> float:
+        intersection_width = max(
+            0.0,
+            min(box1.x2, box2.x2) - max(box1.x, box2.x),
+        )
+        intersection_height = max(
+            0.0,
+            min(box1.y2, box2.y2) - max(box1.y, box2.y),
+        )
+        intersection_area = intersection_width * intersection_height
+        box1_area = max(0.0, box1.x2 - box1.x) * max(0.0, box1.y2 - box1.y)
+        box2_area = max(0.0, box2.x2 - box2.x) * max(0.0, box2.y2 - box2.y)
+        smaller_area = min(box1_area, box2_area)
+        if smaller_area <= 0:
+            return 0.0
+        return intersection_area / smaller_area
 
     def _merge_overlapping_clusters(
         self, lines: dict[int, list[PdfCharacter]], char_height_average: float
@@ -775,6 +1067,259 @@ class ParagraphFinder:
         # The lines are already sorted vertically due to the scanning process.
         paragraph.pdf_paragraph_composition = new_line_compositions + other_compositions
         self.update_paragraph_data(paragraph)
+
+    def _split_merged_physical_lines(self, paragraph: PdfParagraph) -> None:
+        """Recover physical lines accidentally merged by vertical clustering.
+
+        The line-threading algorithm can merge two adjacent slide lines when glyph
+        boxes overlap vertically. Character order still contains a clear coordinate
+        rewind, so split on the same newline predicate used during text extraction.
+        """
+
+        rebuilt_compositions: list[PdfParagraphComposition] = []
+        for composition in paragraph.pdf_paragraph_composition:
+            line = composition.pdf_line
+            if not line or not line.pdf_character:
+                rebuilt_compositions.append(composition)
+                continue
+
+            segments: list[list[PdfCharacter]] = [[]]
+            for char in line.pdf_character:
+                current_segment = segments[-1]
+                if current_segment and Layout.is_newline(current_segment[-1], char):
+                    segments.append([])
+                segments[-1].append(char)
+
+            rebuilt_compositions.extend(
+                self.create_line(segment) for segment in segments if segment
+            )
+
+        paragraph.pdf_paragraph_composition = rebuilt_compositions
+        self.update_paragraph_data(paragraph)
+
+    @staticmethod
+    def _line_text(line: PdfLine) -> str:
+        return "".join(char.char_unicode or "" for char in line.pdf_character)
+
+    @staticmethod
+    def _explicit_list_marker_indent(line: PdfLine) -> float | None:
+        """Return the text-column offset for a textual list marker."""
+
+        chars = [
+            char
+            for char in line.pdf_character
+            if char.char_unicode and not char.char_unicode.isspace()
+        ]
+        if len(chars) < 2 or line.box is None:
+            return None
+
+        marker_end = None
+        first = chars[0].char_unicode
+        if first.isdigit():
+            marker_end = 1
+            while marker_end < len(chars) and chars[marker_end].char_unicode.isdigit():
+                marker_end += 1
+            if marker_end < len(chars) and chars[marker_end].char_unicode in (".", ")"):
+                marker_end += 1
+            elif marker_end < len(chars):
+                previous_box = chars[marker_end - 1].visual_bbox.box
+                next_box = chars[marker_end].visual_bbox.box
+                marker_width = max(1.0, previous_box.x2 - previous_box.x)
+                if next_box.x - previous_box.x2 < marker_width * 1.5:
+                    return None
+        elif first in ("(", "["):
+            closing = ")" if first == "(" else "]"
+            marker_end = 1
+            while marker_end < len(chars) and chars[marker_end].char_unicode.isdigit():
+                marker_end += 1
+            if marker_end >= len(chars) or chars[marker_end].char_unicode != closing:
+                return None
+            marker_end += 1
+        elif first.isalpha() and len(chars) > 2 and chars[1].char_unicode in (".", ")"):
+            marker_end = 2
+
+        if marker_end is None or marker_end >= len(chars):
+            return None
+        text_box = chars[marker_end].visual_bbox.box
+        return max(0.0, text_box.x - line.box.x)
+
+    @staticmethod
+    def _line_external_bullet(page: Page, line: PdfLine):
+        """Return a small bullet Form XObject immediately left of a line."""
+
+        if line.box is None:
+            return None
+        line_height = max(1.0, line.box.y2 - line.box.y)
+        for form in page.pdf_form:
+            box = form.box
+            if box is None:
+                continue
+            width = box.x2 - box.x
+            height = box.y2 - box.y
+            if width <= 0 or height <= 0:
+                continue
+            if width > line_height * 1.25 or height > line_height * 1.25:
+                continue
+            gap = line.box.x - box.x2
+            if gap < 0 or gap > max(12.0, line_height * 1.75):
+                continue
+            vertical_overlap = min(box.y2, line.box.y2) - max(box.y, line.box.y)
+            if vertical_overlap > 0:
+                return form
+        return None
+
+    def _clone_structural_paragraph(
+        self,
+        source: PdfParagraph,
+        compositions: list[PdfParagraphComposition],
+        *,
+        keep_debug_id: bool,
+    ) -> PdfParagraph:
+        paragraph = PdfParagraph(
+            pdf_paragraph_composition=compositions,
+            pdf_style=source.pdf_style,
+            xobj_id=source.xobj_id,
+            vertical=source.vertical,
+            debug_id=source.debug_id if keep_debug_id else generate_base58_id(),
+            layout_label=source.layout_label,
+            layout_id=source.layout_id,
+            render_order=source.render_order,
+        )
+        self.update_paragraph_data(paragraph, update_unicode=True)
+        return paragraph
+
+    def _is_structured_formula_block(
+        self,
+        compositions: list[PdfParagraphComposition],
+    ) -> bool:
+        lines = [composition.pdf_line for composition in compositions]
+        if len(lines) < 3 or any(line is None or line.box is None for line in lines):
+            return False
+
+        widths = [line.box.x2 - line.box.x for line in lines]
+        max_width = max(widths, default=0.0)
+        if max_width <= 0:
+            return False
+
+        short_middle_row = any(
+            0 < index < len(lines) - 1
+            and len(self._line_text(line).strip()) <= 4
+            and widths[index] < max_width * 0.35
+            for index, line in enumerate(lines)
+        )
+        formula_like_rows = sum(
+            bool(
+                re.search(
+                    r"[A-Za-z][A-Za-z0-9_]*\s*[:=]",
+                    self._line_text(line),
+                )
+            )
+            for line in lines
+        )
+        return short_middle_row and formula_like_rows >= 2
+
+    def _split_structural_paragraphs(
+        self,
+        page: Page,
+        paragraphs: list[PdfParagraph],
+    ) -> None:
+        """Split hard list/formula boundaries while keeping soft wraps together."""
+
+        structured: list[PdfParagraph] = []
+        for source in paragraphs:
+            line_compositions = [
+                composition
+                for composition in source.pdf_paragraph_composition
+                if composition.pdf_line
+            ]
+            other_compositions = [
+                composition
+                for composition in source.pdf_paragraph_composition
+                if not composition.pdf_line
+            ]
+            if not line_compositions:
+                structured.append(source)
+                continue
+
+            groups: list[
+                tuple[list[PdfParagraphComposition], bool, float | None, str | None]
+            ] = []
+            for composition in line_compositions:
+                line = composition.pdf_line
+                explicit_indent = self._explicit_list_marker_indent(line)
+                external_bullet = self._line_external_bullet(page, line)
+                starts_list_item = (
+                    explicit_indent is not None or external_bullet is not None
+                )
+                marker_indent = explicit_indent
+                list_marker = None
+                if explicit_indent is None and external_bullet is not None:
+                    marker_indent = max(0.0, line.box.x - external_bullet.box.x)
+                    list_marker = "• "
+                if starts_list_item or not groups:
+                    groups.append(
+                        ([composition], starts_list_item, marker_indent, list_marker)
+                    )
+                else:
+                    groups[-1][0].append(composition)
+
+            if other_compositions:
+                groups[-1][0].extend(other_compositions)
+
+            split_groups: list[tuple[PdfParagraph, bool, float | None, str | None]] = []
+            for group_index, (
+                compositions,
+                is_list_item,
+                marker_indent,
+                list_marker,
+            ) in enumerate(groups):
+                paragraph = self._clone_structural_paragraph(
+                    source,
+                    compositions,
+                    keep_debug_id=group_index == 0,
+                )
+                paragraph.list_item = is_list_item
+                if marker_indent is not None:
+                    paragraph.continuation_indent = marker_indent
+                paragraph.list_marker = list_marker
+                split_groups.append(
+                    (paragraph, is_list_item, marker_indent, list_marker)
+                )
+
+            for paragraph, is_list_item, _marker_indent, _list_marker in split_groups:
+                compositions = paragraph.pdf_paragraph_composition
+                if not is_list_item and self._is_structured_formula_block(compositions):
+                    for row_index, composition in enumerate(compositions):
+                        row = self._clone_structural_paragraph(
+                            paragraph,
+                            [composition],
+                            keep_debug_id=row_index == 0,
+                        )
+                        row.force_translate = True
+                        row.preserve_source_alignment = True
+                        structured.append(row)
+                else:
+                    structured.append(paragraph)
+
+        list_starts = sorted(
+            paragraph.box.x
+            for paragraph in structured
+            if paragraph.list_item and paragraph.box is not None
+        )
+        level_starts: list[float] = []
+        for start in list_starts:
+            if not level_starts or start - level_starts[-1] > 5:
+                level_starts.append(start)
+
+        for paragraph in structured:
+            if not paragraph.list_item or paragraph.box is None:
+                continue
+            paragraph.list_level = min(
+                range(len(level_starts)),
+                key=lambda index: abs(level_starts[index] - paragraph.box.x),
+            )
+
+        paragraphs[:] = structured
 
     def process_paragraph_spacing(self, paragraph: PdfParagraph):
         if not paragraph.pdf_paragraph_composition:

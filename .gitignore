@@ -26,6 +26,7 @@ memray*
 __pycache__
 .ruff_cache
 yadt.toml
+babeldoc.toml
 examples/
 /make_gif.py
 /dist

@@ -298,7 +298,10 @@ class ILTranslatorLLMOnly:
             return False
 
         # Minimum length check
-        if len(paragraph.unicode) < self.translation_config.min_text_length:
+        if (
+            len(paragraph.unicode) < self.translation_config.min_text_length
+            and not paragraph.force_translate
+        ):
             return False
 
         # Body text check if requested
@@ -561,7 +564,10 @@ class ILTranslatorLLMOnly:
                 continue
 
             # Check minimum length - advance progress bar if filtered out
-            if len(paragraph.unicode) < self.translation_config.min_text_length:
+            if (
+                len(paragraph.unicode) < self.translation_config.min_text_length
+                and not paragraph.force_translate
+            ):
                 if pbar:
                     pbar.advance(1)
                 continue
@@ -771,7 +777,7 @@ class ILTranslatorLLMOnly:
                             "Translation result is the same as input, fallback."
                         )
                         llm_translate_tracker.set_placeholder_full_match()
-                        logger.warning(
+                        logger.info(
                             "Translation result is the same as input, fallback."
                         )
                         continue
@@ -780,7 +786,7 @@ class ILTranslatorLLMOnly:
                         llm_translate_tracker.set_error_message(
                             f"Translation result is too long or too short. Input: {input_token_count}, Output: {output_token_count}"
                         )
-                        logger.warning(
+                        logger.info(
                             f"Translation result is too long or too short. Input: {input_token_count}, Output: {output_token_count}"
                         )
                         llm_translate_tracker.set_placeholder_full_match()
@@ -794,7 +800,7 @@ class ILTranslatorLLMOnly:
                             llm_translate_tracker.set_error_message(
                                 f"Translation result edit distance is too small. distance: {edit_distance}, input: {input_unicode}, output: {output_unicode}"
                             )
-                            logger.warning(
+                            logger.info(
                                 f"Translation result edit distance is too small. distance: {edit_distance}, input: {input_unicode}, output: {output_unicode}"
                             )
                             llm_translate_tracker.set_placeholder_full_match()
@@ -821,7 +827,7 @@ class ILTranslatorLLMOnly:
                     if should_fallback:
                         self.fallback_count += 1
                         inputs[id_][4].set_fallback_to_translate()
-                        logger.warning(
+                        logger.info(
                             f"Fallback to simple translation. paragraph id: {inputs[id_][2].debug_id}"
                         )
                         paragraph_token_count = self.calc_token_count(
