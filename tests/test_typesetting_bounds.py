@@ -2,7 +2,6 @@ import copy
 from types import SimpleNamespace
 
 import pymupdf
-import pytest
 from babeldoc.format.pdf.document_il import Box
 from babeldoc.format.pdf.document_il import Cropbox
 from babeldoc.format.pdf.document_il import Document
@@ -123,7 +122,15 @@ def test_oversized_unit_after_line_wrap_is_not_reported_as_fitting():
     assert not fits
 
 
-def test_unfittable_content_raises_instead_of_silently_disappearing():
+def rendered_text(paragraph):
+    return "".join(
+        composition.pdf_character.char_unicode
+        for composition in paragraph.pdf_paragraph_composition
+        if composition.pdf_character
+    )
+
+
+def test_unfittable_content_overflows_with_warning_instead_of_aborting(caplog):
     text = paragraph(Box(0, 0, 30, 80))
     wide = TypesettingUnit(
         char=PdfCharacter(
@@ -132,8 +139,26 @@ def test_unfittable_content_raises_instead_of_silently_disappearing():
             char_unicode="W",
         )
     )
-    with pytest.raises(ValueError, match="cannot fit"):
-        engine().retypeset_with_precomputed_scale(text, page_with(text), [wide], 1.0)
+    # The scale search bottoms out at 0.1 for content that fits nowhere.
+    engine().retypeset_with_precomputed_scale(text, page_with(text), [wide], 0.1)
+    assert rendered_text(text) == "W"
+    assert text.scale >= 0.5
+    assert "body" in caplog.text
+    assert "cannot fit" in caplog.text
+
+
+def test_collapsed_debug_label_renders_quietly(caplog):
+    # --debug layout labels have no debug_id and may be squeezed to ~0 height.
+    label = paragraph(Box(69, 604.95, 525, 605))
+    label.debug_id = None
+    page = Page(
+        page_number=0,
+        cropbox=Cropbox(box=Box(0, 0, 600, 800)),
+        pdf_paragraph=[label],
+    )
+    engine().retypeset_with_precomputed_scale(label, page, units("plain"), 1.0)
+    assert rendered_text(label) == "plain"
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_dense_box_does_not_shrink_unrelated_body_text(monkeypatch):

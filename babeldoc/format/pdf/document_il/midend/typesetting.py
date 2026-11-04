@@ -28,6 +28,9 @@ from babeldoc.format.pdf.translation_config import WatermarkOutputMode
 
 logger = logging.getLogger(__name__)
 
+# Smallest scale used when a paragraph fits at no scale and must overflow.
+OVERFLOW_FALLBACK_MIN_SCALE = 0.5
+
 LINE_BREAK_REGEX = regex.compile(
     r"^["
     r"a-z"
@@ -999,6 +1002,91 @@ class Typesetting:
             default=None,
         )
 
+    @property
+    def _line_skip(self) -> float:
+        return 1.50 if self.is_cjk else 1.3
+
+    def _get_layout_box(
+        self, paragraph: il_version_1.PdfParagraph, page: il_version_1.Page
+    ) -> Box:
+        """Return the box a paragraph's translated text must be laid out in."""
+        box = copy.deepcopy(paragraph.box)
+        if paragraph.list_marker and paragraph.continuation_indent:
+            box.x -= paragraph.continuation_indent
+        # The source width is a layout constraint, not spare page whitespace.
+        # Wrap/shrink inside it instead of widening callouts, columns or tables.
+        container = self._get_containing_graphic_box(paragraph.box, page)
+        if container is not None and not paragraph.preserve_source_alignment:
+            # A short continuation/citation may have a much narrower ink box
+            # than its column. Use only the width of aligned source paragraphs
+            # in this same panel, never the page-wide whitespace to its right.
+            for sibling in page.pdf_paragraph:
+                if sibling.box is None or abs(sibling.box.x - paragraph.box.x) > 2:
+                    continue
+                if self._get_containing_graphic_box(sibling.box, page) == container:
+                    box.x2 = max(box.x2, sibling.box.x2)
+            box.x2 = min(box.x2, container.x2 - 2)
+        return box
+
+    @staticmethod
+    def _apply_layout(
+        paragraph: il_version_1.PdfParagraph,
+        page: il_version_1.Page,
+        box: Box,
+        scale: float,
+        typeset_units: list[TypesettingUnit],
+    ) -> None:
+        paragraph.scale = scale
+        paragraph.box = copy.deepcopy(box)
+        paragraph.pdf_paragraph_composition = []
+        for unit in typeset_units:
+            chars, curves, forms = unit.render()
+            for char in chars:
+                paragraph.pdf_paragraph_composition.append(
+                    PdfParagraphComposition(pdf_character=char),
+                )
+            for curve in curves:
+                page.pdf_curve.append(curve)
+            for form in forms:
+                page.pdf_form.append(form)
+
+    def _apply_overflow_layout(
+        self,
+        paragraph: il_version_1.PdfParagraph,
+        page: il_version_1.Page,
+        typesetting_units: list[TypesettingUnit],
+        precomputed_scale: float,
+    ) -> None:
+        """Render a paragraph that fits at no scale, letting it overflow its box.
+
+        Dropping the text would lose content silently, and raising would abort
+        the whole document over one paragraph. The scale search already showed
+        that shrinking cannot make it fit, so keep the text legible instead of
+        rendering it at the search's minimum scale.
+        """
+        scale = min(1.0, max(precomputed_scale, OVERFLOW_FALLBACK_MIN_SCALE))
+        box = self._get_layout_box(paragraph, page)
+        typeset_units, _ = self._layout_typesetting_units(
+            typesetting_units,
+            box,
+            scale,
+            self._line_skip,
+            paragraph,
+            use_english_line_break=False,
+            allow_overflow=True,
+        )
+        self._apply_layout(paragraph, page, box, scale, typeset_units)
+        # Paragraphs without a debug_id are synthetic (--debug labels, watermark
+        # notes). They routinely overflow tiny boxes, so stay quiet about them.
+        if paragraph.debug_id:
+            logger.warning(
+                "Paragraph %s on page %s cannot fit within its layout bounds; "
+                "rendering it at scale %.2f with overflow.",
+                paragraph.debug_id,
+                page.page_number,
+                scale,
+            )
+
     def _find_optimal_scale_and_layout(
         self,
         paragraph: il_version_1.PdfParagraph,
@@ -1024,24 +1112,9 @@ class Typesetting:
         if not paragraph.box:
             return initial_scale, None
 
-        box = copy.deepcopy(paragraph.box)
-        if paragraph.list_marker and paragraph.continuation_indent:
-            box.x -= paragraph.continuation_indent
-        # The source width is a layout constraint, not spare page whitespace.
-        # Wrap/shrink inside it instead of widening callouts, columns or tables.
-        container = self._get_containing_graphic_box(paragraph.box, page)
-        if container is not None and not paragraph.preserve_source_alignment:
-            # A short continuation/citation may have a much narrower ink box
-            # than its column. Use only the width of aligned source paragraphs
-            # in this same panel, never the page-wide whitespace to its right.
-            for sibling in page.pdf_paragraph:
-                if sibling.box is None or abs(sibling.box.x - paragraph.box.x) > 2:
-                    continue
-                if self._get_containing_graphic_box(sibling.box, page) == container:
-                    box.x2 = max(box.x2, sibling.box.x2)
-            box.x2 = min(box.x2, container.x2 - 2)
+        box = self._get_layout_box(paragraph, page)
         scale = initial_scale
-        line_skip = 1.50 if self.is_cjk else 1.3
+        line_skip = self._line_skip
         min_scale = 0.1
         tried_bottom_expansion = False
         final_typeset_units = None
@@ -1062,19 +1135,7 @@ class Typesetting:
                 if all_units_fit:
                     if apply_layout:
                         # 实际应用排版结果
-                        paragraph.scale = scale
-                        paragraph.box = copy.deepcopy(box)
-                        paragraph.pdf_paragraph_composition = []
-                        for unit in typeset_units:
-                            chars, curves, forms = unit.render()
-                            for char in chars:
-                                paragraph.pdf_paragraph_composition.append(
-                                    PdfParagraphComposition(pdf_character=char),
-                                )
-                            for curve in curves:
-                                page.pdf_curve.append(curve)
-                            for form in forms:
-                                page.pdf_form.append(form)
+                        self._apply_layout(paragraph, page, box, scale, typeset_units)
                         final_typeset_units = typeset_units
                     return scale, final_typeset_units
             except Exception:
@@ -1157,8 +1218,8 @@ class Typesetting:
             apply_layout=True,
         )
         if laid_out_units is None:
-            raise ValueError(
-                f"Paragraph {paragraph.debug_id} cannot fit within its layout bounds"
+            self._apply_overflow_layout(
+                paragraph, page, typesetting_units, precomputed_scale
             )
 
     def typesetting_document(self, document: il_version_1.Document):
@@ -1370,6 +1431,7 @@ class Typesetting:
         line_skip: float,
         paragraph: il_version_1.PdfParagraph,
         use_english_line_break: bool = True,
+        allow_overflow: bool = False,
     ) -> tuple[list[TypesettingUnit], bool]:
         """布局排版单元。
 
@@ -1377,6 +1439,8 @@ class Typesetting:
             typesetting_units: 要布局的排版单元列表
             box: 布局边界框
             scale: 缩放因子
+            allow_overflow: Place a unit wider than an empty line on that line
+                instead of giving up, so every unit is returned.
 
         Returns:
             tuple[list[TypesettingUnit], bool]: (已布局的排版单元列表，是否所有单元都放得下)
@@ -1484,7 +1548,7 @@ class Typesetting:
                 punctuation_width += following.width * scale
 
             # 如果当前行放不下这个元素，换行
-            if current_x + unit_width > box.x2 or (
+            needs_line_break = current_x + unit_width > box.x2 or (
                 not unit.is_hung_punctuation
                 and (
                     current_x + unit_width + punctuation_width > box.x2
@@ -1498,7 +1562,11 @@ class Typesetting:
                         and current_x + unit_width * 2 > box.x2
                     )
                 )
-            ):
+            )
+            if needs_line_break and allow_overflow and not current_line_heights:
+                # Wrapping onto another empty line cannot help; let it overflow.
+                needs_line_break = False
+            if needs_line_break:
                 # 换行
                 current_x = box.x + continuation_indent
                 if not current_line_heights:
