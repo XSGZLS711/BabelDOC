@@ -1,9 +1,12 @@
 import ast
+import hashlib
 import logging
 import platform
 import re
+import shutil
 import threading
 from collections.abc import Generator
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -27,6 +30,7 @@ import pymupdf
 
 import babeldoc.format.pdf.document_il.il_version_1
 from babeldoc.assets.assets import get_doclayout_onnx_model_path
+from babeldoc.const import CACHE_FOLDER
 
 # from huggingface_hub import hf_hub_download
 
@@ -35,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 # 检测操作系统类型
 os_name = platform.system()
+
+# Compiled CoreML layout model, reused across runs (one entry per cache key).
+COREML_CACHE_FOLDER = CACHE_FOLDER / "coreml_doclayout"
 
 
 class OnnxModel(DocLayoutModel):
@@ -57,8 +64,21 @@ class OnnxModel(DocLayoutModel):
             # Fix input shapes to [1, 3, 1024, 1024] so CoreML can take over
             # 96%+ of the graph nodes (658/681) instead of just 3/823.
             model = self._make_static_model(model, self._FIXED_IMGSZ)
+            # Without a cache directory ONNX Runtime compiles the model into new
+            # temp files on every start and only deletes them when the session
+            # is destroyed, so every process that ends without a clean shutdown
+            # (killed worker, os._exit, crash) leaves ~180 MB in $TMPDIR. Compile
+            # once into a persistent cache instead; the key changes with the
+            # model, input size, ORT version and macOS version, so a stale
+            # compile is never reused. This also cuts model load from ~5s to <1s.
+            cache_key = self._coreml_cache_key(model_path)
+            self._set_metadata(model, "COREML_CACHE_KEY", cache_key)
+            self._prune_coreml_cache(keep=cache_key)
             providers = [
-                "CoreMLExecutionProvider",
+                (
+                    "CoreMLExecutionProvider",
+                    {"ModelCacheDirectory": str(COREML_CACHE_FOLDER)},
+                ),
                 "CPUExecutionProvider",
             ]
             logger.info(
@@ -76,12 +96,59 @@ class OnnxModel(DocLayoutModel):
         # CoreML reports unsupported nodes that ONNX Runtime safely routes to CPU.
         # Keep genuine runtime errors visible without flooding the terminal.
         session_options.log_severity_level = 3
-        self.model = onnxruntime.InferenceSession(
-            model.SerializeToString(),
-            sess_options=session_options,
-            providers=providers,
-        )
+        model_bytes = model.SerializeToString()
+        try:
+            self.model = onnxruntime.InferenceSession(
+                model_bytes,
+                sess_options=session_options,
+                providers=providers,
+            )
+        except Exception:
+            if not use_coreml:
+                raise
+            # A half-written or incompatible cache entry: drop it so the next
+            # run compiles a fresh one, and compile without the cache for now.
+            logger.warning(
+                "CoreML model cache unusable, rebuilding it next run", exc_info=True
+            )
+            shutil.rmtree(COREML_CACHE_FOLDER / cache_key, ignore_errors=True)
+            self.model = onnxruntime.InferenceSession(
+                model_bytes,
+                sess_options=session_options,
+                providers=["CoreMLExecutionProvider", "CPUExecutionProvider"],
+            )
         self.lock = threading.Lock()
+
+    @classmethod
+    def _coreml_cache_key(cls, model_path: str) -> str:
+        """Alphanumeric key (ONNX Runtime allows at most 64 characters)."""
+        digest = hashlib.sha256()
+        with Path(model_path).open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        digest.update(
+            f"{cls._FIXED_IMGSZ}|{onnxruntime.__version__}|{platform.mac_ver()[0]}".encode()
+        )
+        return digest.hexdigest()[:32]
+
+    @staticmethod
+    def _set_metadata(model, key: str, value: str):
+        for prop in list(model.metadata_props):
+            if prop.key == key:
+                model.metadata_props.remove(prop)
+        prop = model.metadata_props.add()
+        prop.key = key
+        prop.value = value
+
+    @staticmethod
+    def _prune_coreml_cache(keep: str):
+        """ONNX Runtime never deletes cache entries; drop the ones whose key no
+        longer matches (old model, ORT or macOS version)."""
+        if not COREML_CACHE_FOLDER.is_dir():
+            return
+        for entry in COREML_CACHE_FOLDER.iterdir():
+            if entry.name != keep:
+                shutil.rmtree(entry, ignore_errors=True)
 
     @staticmethod
     def _make_static_model(model, imgsz):
