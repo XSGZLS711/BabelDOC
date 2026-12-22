@@ -19,7 +19,7 @@ def _translate(shared, engine_translate):
     translator.pre_translate_paragraph = lambda *_: ("text", None)
     translator.post_translate_paragraph = lambda *_: None
     tracker = SimpleNamespace(new_llm_translate_tracker=lambda: None)
-    pbar = SimpleNamespace(advance=lambda _: None)
+    pbar = SimpleNamespace(advance=lambda: None)
     paragraph = SimpleNamespace(debug_id="p", unicode="text")
     translator.translate_paragraph(paragraph, None, pbar=pbar, tracker=tracker)
 
