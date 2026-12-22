@@ -144,11 +144,15 @@ class OnnxModel(DocLayoutModel):
     def _prune_coreml_cache(keep: str):
         """ONNX Runtime never deletes cache entries; drop the ones whose key no
         longer matches (old model, ORT or macOS version)."""
-        if not COREML_CACHE_FOLDER.is_dir():
-            return
-        for entry in COREML_CACHE_FOLDER.iterdir():
-            if entry.name != keep:
-                shutil.rmtree(entry, ignore_errors=True)
+        try:
+            if not COREML_CACHE_FOLDER.is_dir():
+                return
+            for entry in COREML_CACHE_FOLDER.iterdir():
+                if entry.name != keep:
+                    shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            # Only housekeeping: an unreadable cache must not stop the model load.
+            logger.warning("Could not prune the CoreML model cache", exc_info=True)
 
     @staticmethod
     def _make_static_model(model, imgsz):
