@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import json
 import logging
 import multiprocessing as mp
 import queue
@@ -60,6 +62,11 @@ def create_parser():
         "--quiet",
         action="store_true",
         help="Show one compact progress line and only actionable warnings.",
+    )
+    parser.add_argument(
+        "--progress-json",
+        action="store_true",
+        help="Print progress and results as one JSON object per line on stdout instead of a progress bar, for programs that embed this CLI.",
     )
     parser.add_argument(
         "--warmup",
@@ -643,9 +650,7 @@ async def main():
             anthropic_fallback_kwargs["fallback_base_url"] = (
                 args.openai_fallback_base_url
             )
-            anthropic_fallback_kwargs["fallback_api_key"] = (
-                args.openai_fallback_api_key
-            )
+            anthropic_fallback_kwargs["fallback_api_key"] = args.openai_fallback_api_key
             anthropic_fallback_kwargs["fallback_model"] = (
                 args.openai_fallback_model or args.anthropic_model
             )
@@ -672,7 +677,8 @@ async def main():
                 base_url=(
                     args.anthropic_term_extraction_base_url or args.anthropic_base_url
                 ),
-                api_key=args.anthropic_term_extraction_api_key or args.anthropic_api_key,
+                api_key=args.anthropic_term_extraction_api_key
+                or args.anthropic_api_key,
                 ignore_cache=args.ignore_cache,
                 max_tokens=args.anthropic_max_tokens,
                 **anthropic_fallback_kwargs,
@@ -878,9 +884,12 @@ async def main():
 
         getattr(doc_layout_model, "init_font_mapper", nop)(config)
         # Create progress handler
-        progress_context, progress_handler = create_progress_handler(
-            config, show_log=False, compact=args.quiet
-        )
+        if args.progress_json:
+            progress_context, progress_handler = create_json_progress_handler()
+        else:
+            progress_context, progress_handler = create_progress_handler(
+                config, show_log=False, compact=args.quiet
+            )
         translate_result = None
 
         # 开始翻译
@@ -898,19 +907,10 @@ async def main():
                     if not args.quiet:
                         logger.info(str(result))
                     break
-        if args.quiet and translate_result is not None:
+        if args.quiet and not args.progress_json and translate_result is not None:
             print("✅ Translation complete")
-            output_paths = (
-                translate_result.mono_pdf_path,
-                translate_result.dual_pdf_path,
-                translate_result.no_watermark_mono_pdf_path,
-                translate_result.no_watermark_dual_pdf_path,
-            )
-            seen_paths = set()
-            for output_path in output_paths:
-                if output_path and output_path not in seen_paths:
-                    print(f"📄 {output_path}")
-                    seen_paths.add(output_path)
+            for output_path in dict.fromkeys(_output_paths(translate_result).values()):
+                print(f"📄 {output_path}")
         usage = config.term_extraction_token_usage
         total_term_extraction_total_tokens += usage["total_tokens"]
         total_term_extraction_prompt_tokens += usage["prompt_tokens"]
@@ -939,6 +939,41 @@ async def main():
             term_extraction_translator.completion_token_count.value,
             term_extraction_translator.cache_hit_prompt_token_count.value,
         )
+
+
+def _output_paths(translate_result) -> dict[str, str]:
+    """Return the generated PDFs by kind. Two kinds may share one file."""
+    paths = {
+        name: getattr(translate_result, f"{name}_pdf_path")
+        for name in ("mono", "dual", "no_watermark_mono", "no_watermark_dual")
+    }
+    return {name: str(path) for name, path in paths.items() if path}
+
+
+def create_json_progress_handler():
+    """Create a handler that reports events as JSON Lines on stdout.
+
+    This output is a public interface, documented in the README. Adding fields is
+    fine; bump the ``babeldoc_progress`` number when changing or removing one.
+    """
+
+    def progress_handler(event):
+        event_type = event["type"]
+        payload = {"babeldoc_progress": 1, "type": event_type}
+        if event_type in {"progress_start", "progress_update", "progress_end"}:
+            for key in ("stage", "overall_progress", "part_index", "total_parts"):
+                payload[key] = event.get(key)
+        elif event_type == "finish":
+            payload["outputs"] = _output_paths(event["translate_result"])
+        elif event_type == "error":
+            payload["error"] = str(event.get("error"))
+        else:
+            return
+        # A single write keeps the line intact when logging threads also print.
+        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.flush()
+
+    return contextlib.nullcontext(), progress_handler
 
 
 def create_progress_handler(

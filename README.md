@@ -234,6 +234,11 @@ uv run babeldoc --files example.pdf --files example2.pdf --openai --openai-model
 - `--output`, `-o`: Output directory for translated files. If not set, use current working directory.
 - `--debug`: Enable debug logging level and export detailed intermediate results in `~/.cache/babeldoc/working`.
 - `--report-interval`: Progress report interval in seconds (default: 0.1).
+- `--progress-json`: Print progress and results as JSON Lines on stdout instead of a progress bar, for programs that run BabelDOC as a subprocess.
+  - Every event line is an object containing `"babeldoc_progress": 1` (the format version) and a `type`. Ignore any other line, such as logs (add `--quiet` to keep only warnings).
+  - `progress_start`, `progress_update`, `progress_end`: `stage`, `overall_progress` (0-100), `part_index`, `total_parts`.
+  - `finish`: `outputs` maps `mono`, `dual`, `no_watermark_mono` and `no_watermark_dual` to the generated files. Kinds that were not generated are omitted, and two kinds may point to the same file.
+  - `error`: `error` is the message. The exit code can still be 0, so rely on `finish` to detect success.
 
 ### General Options
 
