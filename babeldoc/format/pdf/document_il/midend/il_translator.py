@@ -1273,6 +1273,9 @@ class ILTranslator:
             except ContentFilterError as e:
                 logger.warning(f"ContentFilterError: {e.message}")
                 self.add_content_filter_hint(page, paragraph)
+                self.translation_config.shared_context_cross_split_part.record_failed_paragraph(
+                    e
+                )
                 return
             except Exception as e:
                 logger.exception(
