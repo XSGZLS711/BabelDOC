@@ -603,6 +603,7 @@ def do_translate(
                                 # Create a copy of config for this part
                                 part_config = copy.copy(translation_config)
                                 part_config.skip_clean = True
+                                part_config.is_split_part = True
                                 should_translate_pages = []
                                 for page in range(
                                     split_point.start_page, split_point.end_page + 1
@@ -683,12 +684,27 @@ def do_translate(
                                 )
 
                                 # Process this part
+                                shared_context = (
+                                    translation_config.shared_context_cross_split_part
+                                )
+                                empty_parts_before = (
+                                    shared_context.parts_without_paragraphs
+                                )
                                 result = _do_translate_single(
                                     part_monitor,
                                     part_config,
                                     is_part=True,
                                 )
                                 results[i] = result
+                                if (
+                                    shared_context.parts_without_paragraphs
+                                    > empty_parts_before
+                                ):
+                                    logger.warning(
+                                        f"Pages {split_point.start_page + 1}-"
+                                        f"{split_point.end_page + 1} contain no "
+                                        "extractable text; kept untranslated."
+                                    )
 
                             except Exception as e:
                                 logger.error(f"Error in part {i}: {e}")
@@ -704,6 +720,20 @@ def do_translate(
                         )
 
                         translation_config.shared_context_cross_split_part.raise_if_nothing_translated()
+
+                        shared_context = (
+                            translation_config.shared_context_cross_split_part
+                        )
+                        translated_part_count = sum(
+                            1 for r in results.values() if r is not None
+                        )
+                        if (
+                            shared_context.parts_without_paragraphs
+                            >= translated_part_count
+                        ):
+                            raise ExtractTextError(
+                                "The document contains no paragraphs."
+                            )
 
                         # Merge results
                         merger = ResultMerger(translation_config)

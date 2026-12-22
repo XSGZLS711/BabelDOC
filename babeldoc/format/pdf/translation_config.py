@@ -48,6 +48,8 @@ class SharedContextCrossSplitPart:
         self.translated_paragraph_count: int = 0
         self.failed_paragraph_count: int = 0
         self.last_translation_error: Exception | None = None
+        # Split parts that held no text at all (drawings, outlined text)
+        self.parts_without_paragraphs: int = 0
 
     def record_translated_paragraph(self):
         with self._lock:
@@ -348,6 +350,8 @@ class TranslationConfig:
 
         # Initialize split-related attributes
         self.split_strategy = split_strategy
+        # Set on the per-part copy of the config while translating a split part
+        self.is_split_part = False
 
         # Create a unique working directory for each part
         self._part_working_dirs: dict[int, Path] = {}
