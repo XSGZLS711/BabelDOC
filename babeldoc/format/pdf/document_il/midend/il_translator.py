@@ -1269,6 +1269,7 @@ class ILTranslator:
                 self.post_translate_paragraph(
                     paragraph, tracker, translate_input, translated_text
                 )
+                self.translation_config.shared_context_cross_split_part.record_translated_paragraph()
             except ContentFilterError as e:
                 logger.warning(f"ContentFilterError: {e.message}")
                 self.add_content_filter_hint(page, paragraph)
@@ -1278,4 +1279,7 @@ class ILTranslator:
                     f"Error translating paragraph. Paragraph: {paragraph.debug_id} ({paragraph.unicode}). Error: {e}. ",
                 )
                 # ignore error and continue
+                self.translation_config.shared_context_cross_split_part.record_failed_paragraph(
+                    e
+                )
                 return

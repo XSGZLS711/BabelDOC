@@ -816,6 +816,7 @@ class ILTranslatorLLMOnly:
                         translate_input,
                         translated_text,
                     )
+                    self.translation_config.shared_context_cross_split_part.record_translated_paragraph()
                     should_fallback = False
                     if pbar:
                         pbar.advance(1)

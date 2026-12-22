@@ -13,6 +13,11 @@ class InputFileGeneratedByBabelDOCError(Exception):
         super().__init__(message)
 
 
+class NothingTranslatedError(Exception):
+    def __init__(self, message):
+        super().__init__(message)
+
+
 class ContentFilterError(Exception):
     def __init__(self, message):
         super().__init__(message)
