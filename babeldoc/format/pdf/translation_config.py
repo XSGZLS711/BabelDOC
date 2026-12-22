@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from babeldoc.babeldoc_exception.BabelDOCException import NothingTranslatedError
 from babeldoc.const import CACHE_FOLDER
 from babeldoc.format.pdf.split_manager import BaseSplitStrategy
 from babeldoc.format.pdf.split_manager import PageCountStrategy
@@ -43,6 +44,32 @@ class SharedContextCrossSplitPart:
         # Statistics for valid characters/text across the whole file
         self.valid_char_count_total: int = 0
         self.total_valid_text_token_count: int = 0
+        # Final outcome of each paragraph, after any fallback, across the whole file
+        self.translated_paragraph_count: int = 0
+        self.failed_paragraph_count: int = 0
+        self.last_translation_error: Exception | None = None
+
+    def record_translated_paragraph(self):
+        with self._lock:
+            self.translated_paragraph_count += 1
+
+    def record_failed_paragraph(self, error: Exception):
+        with self._lock:
+            self.failed_paragraph_count += 1
+            self.last_translation_error = error
+
+    def raise_if_nothing_translated(self):
+        """Fail the job when paragraphs were attempted and every one failed.
+
+        Single failures keep the original text, but if nothing succeeded (bad API
+        key, no quota, no network) the output would just be the input again.
+        """
+        with self._lock:
+            if self.failed_paragraph_count and not self.translated_paragraph_count:
+                raise NothingTranslatedError(
+                    f"No paragraph could be translated ({self.failed_paragraph_count} failed). "
+                    f"Last error: {self.last_translation_error}"
+                ) from self.last_translation_error
 
     def snapshot_title_paragraph(self, paragraph) -> TitleContextSnapshot | None:
         if paragraph is None:
@@ -68,6 +95,9 @@ class SharedContextCrossSplitPart:
             # reset statistics buffer when initializing
             self.valid_char_count_total = 0
             self.total_valid_text_token_count = 0
+            self.translated_paragraph_count = 0
+            self.failed_paragraph_count = 0
+            self.last_translation_error = None
 
     def add_raw_extracted_term_pair(self, src: str, tgt: str):
         with self._lock:

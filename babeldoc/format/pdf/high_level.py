@@ -686,6 +686,7 @@ def do_translate(
                                 result = _do_translate_single(
                                     part_monitor,
                                     part_config,
+                                    is_part=True,
                                 )
                                 results[i] = result
 
@@ -701,6 +702,8 @@ def do_translate(
                         translation_config.watermark_output_mode = (
                             original_watermark_mode
                         )
+
+                        translation_config.shared_context_cross_split_part.raise_if_nothing_translated()
 
                         # Merge results
                         merger = ResultMerger(translation_config)
@@ -863,6 +866,7 @@ def check_cid_char(il: il_version_1.Document):
 def _do_translate_single(
     pm: ProgressMonitor,
     translation_config: TranslationConfig,
+    is_part: bool = False,
 ) -> TranslateResult:
     """Original translation logic for a single document or part"""
     translation_config.progress_monitor = pm
@@ -1029,6 +1033,9 @@ def _do_translate_single(
 
         il_translator.translate(docs)
         del il_translator
+        if not is_part:
+            # Parts are checked together, before their results are merged.
+            translation_config.shared_context_cross_split_part.raise_if_nothing_translated()
         logger.debug(f"finish ILTranslator from {temp_pdf_path}")
     else:
         logger.info("skip ILTranslator")
