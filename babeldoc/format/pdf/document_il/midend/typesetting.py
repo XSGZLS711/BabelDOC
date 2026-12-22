@@ -969,8 +969,11 @@ class Typesetting:
                 ):
                     paragraph.optimal_scale = mode_scale
         if not scale_groups:
-            logger.error(
-                "document_scales is empty, there seems no paragraph in this PDF"
+            # An empty split part is expected and already reported by do_translate
+            is_split_part = getattr(self.translation_config, "is_split_part", False)
+            logger.log(
+                logging.DEBUG if is_split_part else logging.ERROR,
+                "document_scales is empty, there seems no paragraph in this PDF",
             )
 
     @staticmethod

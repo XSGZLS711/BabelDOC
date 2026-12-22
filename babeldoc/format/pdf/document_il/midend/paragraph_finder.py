@@ -222,7 +222,14 @@ class ParagraphFinder:
             for page in document.page:
                 total_paragraph_count += len(page.pdf_paragraph)
             if total_paragraph_count == 0:
-                raise ExtractTextError("The document contains no paragraphs.")
+                if not self.translation_config.is_split_part:
+                    raise ExtractTextError("The document contains no paragraphs.")
+                # One part of a longer document with nothing to translate
+                # (drawings, text converted to outlines). Pass its pages
+                # through unchanged; do_translate raises if every part is empty.
+                shared = self.translation_config.shared_context_cross_split_part
+                shared.parts_without_paragraphs += 1
+                return
 
             if self.check_cid_paragraph(document):
                 raise ExtractTextError("The document contains too many CID paragraphs.")
